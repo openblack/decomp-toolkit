@@ -96,6 +96,10 @@ pub struct FoldArgs {
     #[argp(option, long = "module")]
     /// module (DLL) the unit belongs to, by its config `name`; the base image if omitted
     module: Option<String>,
+    #[argp(option, long = "fold-static")]
+    /// static function that /OPT:ICF folded across units onto the copy the symbols file
+    /// names as a global function (repeatable)
+    fold_static: Vec<String>,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]
@@ -199,6 +203,14 @@ struct FoldSymbol {
 /// outside the unit into an undefined reference (dropping its section), and
 /// every one whose name is an `alias` inside the unit into a second symbol on
 /// the function it was folded onto.
+///
+/// A static function folded across units keeps its own name on the kept copy,
+/// which the symbols file then gives as a global function so that the split
+/// objects reference it. The name alone does not tell such a fold from a
+/// static that merely shares the name of another unit's global function, so
+/// only the statics named with `--fold-static` are treated this way: the unit
+/// holding the kept copy makes its static external, and every other unit folds
+/// its copy out onto it.
 fn fold(args: FoldArgs) -> Result<()> {
     const IMAGE_SCN_LNK_COMDAT: u32 = 0x0000_1000;
     const IMAGE_SCN_LNK_REMOVE: u32 = 0x0000_0800;
@@ -350,19 +362,33 @@ fn fold(args: FoldArgs) -> Result<()> {
 
     let mut folded_out = 0usize;
     let mut aliased = 0usize;
+    let mut globalized = 0usize;
     for (o, name, _, section, class, _) in &records {
         if *section <= 0 || leader.get(section) != Some(o) || name.is_empty() {
             continue;
         }
         let Some(entries) = by_name.get(name) else { continue };
+        // A static the original link folded across units (`--fold-static`), whose
+        // kept copy the symbols file names as a global function.
+        let icf_static = *class == IMAGE_SYM_CLASS_STATIC
+            && args.fold_static.iter().any(|n| n == name)
+            && entries.iter().any(|e| !e.alias && !e.local);
         // Our own definition: some non-alias entry of this name lies in the unit.
         if entries.iter().any(|e| !e.alias && inside(e.address)) {
+            if icf_static && entries.iter().any(|e| !e.alias && !e.local && inside(e.address)) {
+                // The kept copy: the other units reference it by name.
+                data[o + 16] = IMAGE_SYM_CLASS_EXTERNAL;
+                debug!("make {} global in {}", name, args.object);
+                globalized += 1;
+            }
             continue;
         }
         // A private name in another unit is not a linkable definition of this
-        // unit's static function. A static folds onto an in-unit alias, or onto a
-        // global alias in another unit: that unit defines the name on its copy.
+        // unit's static function. A static folds onto an in-unit alias, onto a
+        // global alias in another unit (that unit defines the name on its copy),
+        // or, with `--fold-static`, onto a global function of that name there.
         if *class == IMAGE_SYM_CLASS_STATIC
+            && !icf_static
             && !entries.iter().any(|e| e.alias && (inside(e.address) || !e.local))
         {
             continue;
@@ -551,8 +577,8 @@ fn fold(args: FoldArgs) -> Result<()> {
     fs::write(out, &data).with_context(|| format!("Failed to write {}", out))?;
     info!(
         "{}: folded {} COMDAT definitions onto the image, {} onto unit-local functions, \
-         defined {} missing aliases, dropped {} export directives",
-        out, folded_out, aliased, synthesized, exports_removed
+         made {} folded statics global, defined {} missing aliases, dropped {} export directives",
+        out, folded_out, aliased, globalized, synthesized, exports_removed
     );
     Ok(())
 }
@@ -644,17 +670,28 @@ mod fold_tests {
             Self { dir }
         }
 
-        fn fold(&self) -> Vec<u8> {
+        fn fold(&self) -> Vec<u8> { self.fold_statics(&[]) }
+
+        fn fold_statics(&self, fold_static: &[&str]) -> Vec<u8> {
             fold(FoldArgs {
                 object: self.dir.join("input.obj"),
                 config: self.dir.join("config.yml"),
                 unit: "unit.cpp".into(),
                 output: Some(self.dir.join("output.obj")),
                 module: None,
+                fold_static: fold_static.iter().map(|s| s.to_string()).collect(),
             })
             .unwrap();
             fs::read(self.dir.join("output.obj")).unwrap()
         }
+    }
+
+    fn removed(obj: &object::File, sec: usize) -> bool {
+        let section = obj.section_by_index(object::SectionIndex(sec)).unwrap();
+        let object::SectionFlags::Coff { characteristics } = section.flags() else {
+            panic!("expected COFF section");
+        };
+        characteristics & 0x1000 == 0 && characteristics & 0x0800 != 0
     }
 
     impl Drop for Fixture {
@@ -740,6 +777,7 @@ mod fold_tests {
             unit: "unit.cpp".into(),
             output: Some(fixture.dir.join("output.obj")),
             module: module.map(str::to_string),
+            fold_static: Vec::new(),
         };
         assert!(fold(args(None)).is_err());
         assert!(fold(args(Some("other"))).is_err());
@@ -783,6 +821,62 @@ mod fold_tests {
         assert!(public.is_global());
         assert_eq!(public.section_index(), primary.section_index());
         assert!(obj.symbols().all(|s| s.name().unwrap() != "private"));
+    }
+
+    const GLOBAL_IN_UNIT: &str = "alias = .text:0x1000; // type:function scope:global\n";
+    const GLOBAL_ELSEWHERE: &str = "alias = .text:0x2000; // type:function scope:global\n";
+
+    #[test]
+    fn leaves_statics_named_like_global_functions_alone_unless_listed() {
+        for symbols in [GLOBAL_IN_UNIT, GLOBAL_ELSEWHERE] {
+            let fixture = Fixture::new(true, true, symbols);
+            assert_eq!(fixture.fold(), fs::read(fixture.dir.join("input.obj")).unwrap());
+            assert_eq!(
+                fixture.fold_statics(&["primary"]),
+                fs::read(fixture.dir.join("input.obj")).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn makes_the_kept_copy_of_a_folded_static_global() {
+        let fixture = Fixture::new(true, true, GLOBAL_IN_UNIT);
+        let data = fixture.fold_statics(&["alias"]);
+        let obj = object::File::parse(data.as_slice()).unwrap();
+        let alias = obj.symbols().find(|s| s.name().unwrap() == "alias").unwrap();
+        assert!(alias.is_global());
+        assert!(!alias.is_undefined());
+        assert_eq!(alias.section_index(), Some(object::SectionIndex(1)));
+        assert!(!removed(&obj, 1));
+        assert!(!removed(&obj, 3));
+        let primary = obj.symbols().find(|s| s.name().unwrap() == "primary").unwrap();
+        assert!(primary.is_local());
+    }
+
+    #[test]
+    fn folds_a_static_out_onto_another_units_global_function() {
+        let fixture = Fixture::new(true, true, GLOBAL_ELSEWHERE);
+        let data = fixture.fold_statics(&["alias"]);
+        let obj = object::File::parse(data.as_slice()).unwrap();
+        let alias = obj.symbols().find(|s| s.name().unwrap() == "alias").unwrap();
+        assert!(alias.is_undefined());
+        assert!(alias.is_global());
+        // The dropped copy's associative debug section goes with it.
+        assert!(removed(&obj, 1));
+        assert!(removed(&obj, 3));
+        assert!(!removed(&obj, 2));
+    }
+
+    #[test]
+    fn keeps_a_units_own_private_static_of_a_listed_name() {
+        let symbols = format!(
+            "alias = .text:0x1000; // type:function scope:local\n{GLOBAL_ELSEWHERE}"
+        );
+        let fixture = Fixture::new(true, true, &symbols);
+        assert_eq!(
+            fixture.fold_statics(&["alias"]),
+            fs::read(fixture.dir.join("input.obj")).unwrap()
+        );
     }
 }
 

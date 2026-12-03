@@ -78,6 +78,15 @@ Local names in other units do not authorize folding a private definition, and
 missing private aliases are not synthesized. Section auxiliary records are
 distinguished from static function auxiliary records.
 
+With `/OPT:ICF`, the original link may also fold a static function of several
+units onto one copy that keeps the static's own name, for example a `static`
+helper defined in a shared header. Name that copy as a global function in
+`symbols.txt`, so the split objects reference it, and pass its mangled name with
+`--fold-static` (repeatable). The unit whose range holds the copy makes its
+static external; every other unit folds its static out onto it, together with
+the associative sections. A static that merely shares the name of another
+unit's global function is left alone unless listed.
+
 ## Non-contiguous units
 
 A unit may be listed in `splits.txt` with multiple, non-adjacent ranges of
