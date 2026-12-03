@@ -85,11 +85,6 @@ ignore = [
     { id = "RUSTSEC-2026-0398", reason = "zstd-safe 7 pinned by nodtool 1.4 via zstd 0.13; fix requires zstd-safe >=8.2 (nodtool 2.0, still alpha)" },
     { id = "RUSTSEC-2026-0403", reason = "zstd-safe 7 pinned by nodtool 1.4 via zstd 0.13; fix requires zstd-safe >=8.2 (nodtool 2.0, still alpha)" },
 ]
-# If this is true, then cargo deny will use the git executable to fetch advisory database.
-# If this is false, then it uses a built-in git library.
-# Setting this to true can be helpful if you have special authentication requirements that cargo-deny does not support.
-# See Git Authentication for more information about setting up git authentication.
-git-fetch-with-cli = true
 
 # This section is considered when running `cargo deny check licenses`
 # More documentation for the licenses section can be found here:
