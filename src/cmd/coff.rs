@@ -100,6 +100,9 @@ pub struct FoldArgs {
     /// static function that /OPT:ICF folded across units onto the copy the symbols file
     /// names as a global function (repeatable)
     fold_static: Vec<String>,
+    #[argp(option, long = "order-section")]
+    /// order this section's contributions by original symbol placement (repeatable)
+    order_sections: Vec<String>,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]
@@ -187,6 +190,7 @@ pub fn run(args: Args) -> Result<()> {
 
 /// One `name = .section:0xADDR; // ...` line of a symbols file, as far as folding needs it.
 struct FoldSymbol {
+    section: String,
     address: u32,
     alias: bool,
     local: bool,
@@ -243,20 +247,21 @@ fn fold(args: FoldArgs) -> Result<()> {
     for line in fs::read_to_string(symbols_path.to_native())?.lines() {
         let Some((name, rest)) = line.split_once(" = .") else { continue };
         let Some((sec_addr, attrs)) = rest.split_once(';') else { continue };
-        let Some((_, addr)) = sec_addr.split_once(":0x") else { continue };
+        let Some((section, addr)) = sec_addr.split_once(":0x") else { continue };
         let Ok(address) = u32::from_str_radix(addr.trim(), 16) else { continue };
         let alias = attrs.split_whitespace().any(|a| a == "alias");
         let local = attrs.split_whitespace().any(|a| matches!(a, "scope:local" | "noexport"));
         if !alias {
             primary_at.entry(address).or_insert_with(|| name.to_string());
         }
-        by_name.entry(name.to_string()).or_default().push(FoldSymbol { address, alias, local });
+        by_name.entry(name.to_string()).or_default().push(FoldSymbol { section: section.to_string(), address, alias, local });
     }
 
     // Splits file: the unit's address ranges, any section.
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut ranges: Vec<(&str, u32, u32)> = Vec::new();
     let mut in_unit = false;
-    for line in fs::read_to_string(splits_path.to_native())?.lines() {
+    let splits_text = fs::read_to_string(splits_path.to_native())?;
+    for line in splits_text.lines() {
         if !line.starts_with(['\t', ' ']) {
             in_unit = line.trim_end() == format!("{}:", args.unit);
             continue;
@@ -274,13 +279,13 @@ fn fold(args: FoldArgs) -> Result<()> {
             }
         }
         if let (Some(s), Some(e)) = (start, end) {
-            ranges.push((s, e));
+            ranges.push((line.split_whitespace().next().unwrap(), s, e));
         }
     }
     if ranges.is_empty() {
         bail!("Unit '{}' not found in {}", args.unit, splits_path);
     }
-    let inside = |a: u32| ranges.iter().any(|&(s, e)| s <= a && a < e);
+    let inside = |a: u32| ranges.iter().any(|&(_, s, e)| s <= a && a < e);
 
     // The object: header, section headers, symbol table, string table.
     let mut data =
@@ -573,6 +578,9 @@ fn fold(args: FoldArgs) -> Result<()> {
         }
     }
 
+    if !args.order_sections.is_empty() {
+        order_folded_sections(&mut data, &by_name, &ranges, &args.order_sections)?;
+    }
     let out = args.output.as_ref().unwrap_or(&args.object);
     fs::write(out, &data).with_context(|| format!("Failed to write {}", out))?;
     info!(
@@ -580,6 +588,118 @@ fn fold(args: FoldArgs) -> Result<()> {
          made {} folded statics global, defined {} missing aliases, dropped {} export directives",
         out, folded_out, aliased, globalized, synthesized, exports_removed
     );
+    Ok(())
+}
+
+fn order_folded_sections(
+    data: &mut [u8],
+    by_name: &HashMap<String, Vec<FoldSymbol>>,
+    ranges: &[(&str, u32, u32)],
+    sections: &[String],
+) -> Result<()> {
+    use object::{Object, ObjectSection, ObjectSymbol, SymbolKind, pe};
+
+    let obj = object::File::parse(&*data)?;
+    let table = 20;
+    let header_size = std::mem::size_of::<pe::ImageSectionHeader>();
+    let symbol_size = std::mem::size_of::<pe::ImageSymbol>();
+    let symbol_table = u32::from_le_bytes(data[8..12].try_into()?) as usize;
+    let count = u16::from_le_bytes(data[2..4].try_into()?) as usize;
+    let mut order: Vec<_> = (1..=count).collect();
+
+    for name in sections {
+        let mut ranks = Vec::new();
+        for section in obj.sections() {
+            if section.name()? != name || section.size() == 0 {
+                continue;
+            }
+            let object::SectionFlags::Coff { characteristics } = section.flags() else {
+                bail!("Expected COFF flags on {name}");
+            };
+            if characteristics & pe::IMAGE_SCN_LNK_REMOVE != 0 {
+                continue;
+            }
+            let index = section.index();
+            let mut anchors = HashSet::new();
+            for symbol in obj.symbols() {
+                if symbol.section_index() != Some(index) || symbol.address() >= section.size() {
+                    continue;
+                }
+                let Some(entries) = by_name.get(symbol.name()?) else { continue };
+                for entry in entries {
+                    if entry.section != name.strip_prefix('.').unwrap_or(name) {
+                        continue;
+                    }
+                    let addr = u64::from(entry.address);
+                    if !ranges.iter().any(|&(key, begin, end)| {
+                        key == name && u64::from(begin) <= addr && addr < u64::from(end)
+                    }) {
+                        continue;
+                    }
+                    let start = addr.checked_sub(symbol.address()).context("Invalid symbol offset")?;
+                    let end = start + section.size();
+                    if !ranges.iter().any(|&(key, begin, limit)| {
+                        key == name && u64::from(begin) <= start && end <= u64::from(limit)
+                    }) {
+                        bail!("COFF contribution at {start:#x} exceeds the unit's {name} split");
+                    }
+                    anchors.insert(start);
+                }
+            }
+            if anchors.len() > 1 {
+                bail!("Ambiguous original placement of {name} contribution {}", index.0);
+            }
+            if let Some(start) = anchors.into_iter().next() {
+                ranks.push((start, start + section.size(), index.0));
+            }
+        }
+        if ranks.is_empty() {
+            bail!("No named COFF contributions for {name}");
+        }
+        let mut slots = ranks.iter().map(|&(_, _, n)| n).collect::<Vec<_>>();
+        slots.sort_unstable();
+        ranks.sort_unstable();
+        for pair in ranks.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                bail!("Overlapping {name} contributions near {:#x}", pair[1].0);
+            }
+        }
+        for (slot, (_, _, section)) in slots.into_iter().zip(ranks) {
+            order[slot - 1] = section;
+        }
+    }
+
+    let mut new_index = vec![0; count + 1];
+    let headers = data[table..table + count * header_size].to_vec();
+    let mut fields = Vec::new();
+    for (destination, &section) in order.iter().enumerate() {
+        new_index[section] = u16::try_from(destination + 1)?;
+    }
+    for symbol in obj.symbols() {
+        let Some(section) = symbol.section_index() else { continue };
+        let record = symbol_table + symbol.index().0 * symbol_size;
+        fields.push((record + 12, new_index[section.0]));
+        if symbol.kind() == SymbolKind::Section && data[record + 17] > 0 {
+            let aux = record + symbol_size;
+            if data[aux + 14] == pe::IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+                let parent = u16::from_le_bytes(data[aux + 12..aux + 14].try_into()?) as usize;
+                let high = u16::from_le_bytes(data[aux + 16..aux + 18].try_into()?);
+                if parent == 0 || parent > count || high != 0 {
+                    bail!("Invalid associative COFF section parent");
+                }
+                fields.push((aux + 12, new_index[parent]));
+            }
+        }
+    }
+
+    for (destination, section) in order.into_iter().enumerate() {
+        let src = (section - 1) * header_size;
+        let dst = table + destination * header_size;
+        data[dst..dst + header_size].copy_from_slice(&headers[src..src + header_size]);
+    }
+    for (offset, index) in fields {
+        data[offset..offset + 2].copy_from_slice(&index.to_le_bytes());
+    }
     Ok(())
 }
 
@@ -680,6 +800,7 @@ mod fold_tests {
                 output: Some(self.dir.join("output.obj")),
                 module: None,
                 fold_static: fold_static.iter().map(|s| s.to_string()).collect(),
+                order_sections: Vec::new(),
             })
             .unwrap();
             fs::read(self.dir.join("output.obj")).unwrap()
@@ -698,6 +819,47 @@ mod fold_tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn orders_public_and_local_sections_without_changing_payloads_or_associations() {
+        let fixture = Fixture::new(
+            true,
+            false,
+            "primary = .text:0x1010; // type:function scope:local\nalias = .text:0x1000; // type:function\n",
+        );
+        let mut input = fs::read(fixture.dir.join("input.obj")).unwrap();
+        input[140] = 0x90;
+        let second_symbol = 143 + 6 * 18;
+        input[second_symbol + 16] = object::pe::IMAGE_SYM_CLASS_EXTERNAL;
+        fs::write(fixture.dir.join("input.obj"), input.clone()).unwrap();
+
+        fold(FoldArgs {
+            object: fixture.dir.join("input.obj"),
+            config: fixture.dir.join("config.yml"),
+            unit: "unit.cpp".into(),
+            output: Some(fixture.dir.join("output.obj")),
+            module: None,
+            fold_static: Vec::new(),
+            order_sections: vec![".text".into()],
+        })
+        .unwrap();
+
+        let data = fs::read(fixture.dir.join("output.obj")).unwrap();
+        let obj = object::File::parse(data.as_slice()).unwrap();
+        let primary = obj.symbols().find(|s| s.name().unwrap() == "primary").unwrap();
+        let alias = obj.symbols().find(|s| s.name().unwrap() == "alias").unwrap();
+        assert!(primary.is_local());
+        assert!(!alias.is_local());
+        assert_eq!(primary.section_index(), Some(object::SectionIndex(2)));
+        assert_eq!(alias.section_index(), Some(object::SectionIndex(1)));
+        assert_eq!(obj.section_by_index(object::SectionIndex(1)).unwrap().data().unwrap(), [0xc3]);
+        assert_eq!(obj.section_by_index(object::SectionIndex(2)).unwrap().data().unwrap(), [0x90]);
+        assert_eq!(obj.section_by_index(object::SectionIndex(3)).unwrap().name().unwrap(), ".debug$S");
+        let auxiliary_parent = 143 + 9 * 18 + 12;
+        assert_eq!(&input[auxiliary_parent..auxiliary_parent + 2], &2u16.to_le_bytes());
+        assert_eq!(&data[auxiliary_parent..auxiliary_parent + 2], &1u16.to_le_bytes());
+        assert_eq!(&input[140..143], &data[140..143]);
     }
 
     const LOCAL_ALIASES: &str = "primary = .text:0x1000; // type:function scope:local\nalias = .text:0x1000; // type:label scope:local alias\n";
@@ -778,6 +940,7 @@ mod fold_tests {
             output: Some(fixture.dir.join("output.obj")),
             module: module.map(str::to_string),
             fold_static: Vec::new(),
+            order_sections: Vec::new(),
         };
         assert!(fold(args(None)).is_err());
         assert!(fold(args(Some("other"))).is_err());
