@@ -1931,6 +1931,10 @@ pub fn split_obj(
         }
     }
 
+    if obj.architecture == ObjArchitecture::X86 {
+        add_comdat_copies(obj, &mut objects, &mut object_symbols)?;
+    }
+
     // Update relocations
     let mut symbols_to_globalize = vec![];
     for (obj_idx, out_obj) in objects.iter_mut().enumerate() {
@@ -2050,7 +2054,110 @@ pub fn split_obj(
         }
     }
 
+    if obj.architecture == ObjArchitecture::X86 {
+        prepare_for_library_search(obj, &mut objects)?;
+    }
+
     Ok(objects)
+}
+
+/// The import a split object is the thunk of (`jmp [__imp_X]` and padding, nothing else).
+fn import_thunk(object: &ObjInfo) -> Option<String> {
+    let mut sections = object.sections.iter();
+    let (_, section) = sections.next()?;
+    if sections.next().is_some() || section.kind != ObjSectionKind::Code {
+        return None;
+    }
+    let data = &section.data;
+    if data.len() < 6
+        || data[..2] != [0xFF, 0x25]
+        || data[6..].iter().any(|&b| b != 0xCC && b != 0x90)
+    {
+        return None;
+    }
+    let mut relocations = section.relocations.iter();
+    let (address, reloc) = relocations.next()?;
+    let target = &object.symbols[reloc.target_symbol];
+    (relocations.next().is_none()
+        && address == 2
+        && target.section.is_none()
+        && target.name.starts_with("__imp_"))
+    .then(|| target.name.clone())
+}
+
+/// Make the split objects fit to be searched as libraries, the way the original link found
+/// them: a linker pulls a library member in when a reference reaches it, in the order objects
+/// list what they need.
+///
+/// - `add_references` gives a unit the references no relocation of its shows.
+/// - An import's thunk becomes an import library member: it defines `__imp_X` too, as an alias
+///   of the slot in the import address table (renamed `__imp_X$iat`), so that a reference to
+///   either pulls the member and its thunk lands where the linker placed it.
+/// - Every object gets, for each symbol it leaves undefined, the place of the symbol's definer
+///   in the link order, which is the order the image shows the members were pulled in.
+fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<()> {
+    let unit_index: HashMap<&str, usize> =
+        obj.link_order.iter().enumerate().map(|(i, u)| (u.name.as_str(), i)).collect();
+    for (unit, symbol) in &obj.pe_add_references {
+        let Some(&i) = unit_index.get(unit.as_str()) else {
+            bail!("add_references: unit '{unit}' not in link order");
+        };
+        if !objects[i].symbols.iter().any(|(_, s)| s.name == *symbol) {
+            objects[i]
+                .symbols
+                .add_direct(ObjSymbol { name: symbol.clone(), ..Default::default() })?;
+        }
+    }
+
+    let mut thunk_of: HashMap<String, usize> = HashMap::new();
+    // Only the executable's link is searched this way: a DLL's keeps dtk's thunks as they are.
+    for (i, object) in objects.iter_mut().enumerate().filter(|_| obj.module_id == 0) {
+        if let Some(import) = import_thunk(object) {
+            thunk_of.entry(import.clone()).or_insert(i);
+            object.pe_import_thunk = Some(import);
+        }
+    }
+    for object in objects.iter_mut() {
+        let slots = object
+            .symbols
+            .iter()
+            .filter(|(_, s)| s.section.is_some() && thunk_of.contains_key(&s.name))
+            .map(|(i, s)| (i, s.clone()))
+            .collect_vec();
+        for (index, mut symbol) in slots {
+            symbol.name.push_str("$iat");
+            symbol.demangled_name = None;
+            symbol.name_hash = None;
+            symbol.demangled_name_hash = None;
+            object.symbols.replace(index, symbol)?;
+        }
+    }
+
+    let mut definer: HashMap<String, u32> = HashMap::new();
+    for (i, object) in objects.iter().enumerate() {
+        for (_, symbol) in object.symbols.iter() {
+            if symbol.section.is_some() && !symbol.name.is_empty() {
+                definer.entry(symbol.name.clone()).or_insert(i as u32);
+            }
+        }
+    }
+    for (import, &i) in &thunk_of {
+        definer.insert(import.clone(), i as u32);
+    }
+    for object in objects.iter_mut() {
+        let ranks = object
+            .symbols
+            .iter()
+            .filter(|(_, s)| s.section.is_none() && !s.flags.is_common())
+            .filter_map(|(_, s)| {
+                // The CRT's old names (OLDNAMES) are aliases of the underscored ones.
+                let rank = definer.get(&s.name).or_else(|| definer.get(&format!("_{}", s.name)))?;
+                Some((s.name.clone(), *rank))
+            })
+            .collect_vec();
+        object.pe_undefined_rank.extend(ranks);
+    }
+    Ok(())
 }
 
 /// mwld doesn't preserve the original section alignment values
@@ -2084,6 +2191,166 @@ pub fn default_section_align(arch: ObjArchitecture, section: &ObjSection) -> u64
             _ => 8,
         },
     }
+}
+
+/// A unit that references a COMDAT the image kept in an earlier unit (an inline function, a
+/// vftable, a string or floating-point constant) compiled a copy of its own, which the linker
+/// discarded in favour of the first one. Give each such unit its copy back, with the same bytes
+/// and relocations under the same name: its object then references what the compiler's did,
+/// including what the copy's own code needs, and the linker still keeps the first copy. A unit
+/// ahead of the one holding the kept copy cannot have had one (the linker would have kept it),
+/// so it keeps an external reference.
+fn add_comdat_copies(
+    obj: &ObjInfo,
+    objects: &mut [ObjInfo],
+    object_symbols: &mut [HashMap<SymbolIndex, SymbolIndex>],
+) -> Result<()> {
+    let mut owner: HashMap<SymbolIndex, usize> = HashMap::new();
+    for (i, map) in object_symbols.iter().enumerate() {
+        for &s in map.keys() {
+            owner.entry(s).or_insert(i);
+        }
+    }
+    let copyable = |t: SymbolIndex| -> bool {
+        let s = &obj.symbols[t];
+        let Some(section_index) = s.section else { return false };
+        let section = &obj.sections[section_index];
+        if !s.flags.is_comdat()
+            || s.flags.is_stripped()
+            || s.flags.is_common()
+            || !s.size_known
+            || s.size == 0
+            || section.kind == ObjSectionKind::Bss
+            // A function marked `comdat` may still have been out of line in the unit that kept
+            // it, where a COMDAT copy would clash with it: functions need better evidence.
+            || section.kind == ObjSectionKind::Code
+        {
+            return false;
+        }
+        // A copy that would reach into another unit's statics (its exception funclets and
+        // tables, a static it reads) needs copies of those too: leave it out for now.
+        let start = s.address as u32 - if has_vftable_locator(obj, section, s) { 4 } else { 0 };
+        let end = (s.address + s.size) as u32;
+        let inside = |x: &ObjSymbol| {
+            x.section == Some(section_index) && (start as u64..end as u64).contains(&x.address)
+        };
+        let global = |x: &ObjSymbol| x.flags.is_global() || x.flags.is_weak();
+        // A symbol sized over others (a vftable recorded across its neighbours) is no COMDAT.
+        obj.symbols
+            .for_section_range(section_index, start + 1..end)
+            .all(|(i, x)| i == t || x.section != Some(section_index) || !global(x))
+            && section.relocations.range(start..end).all(|(addr, r)| {
+                let target = &obj.symbols[r.target_symbol];
+                // Another complete object locator: several vftables recorded as one.
+                let locator = addr > start && target.name.starts_with("??_R4");
+                !locator && (global(target) || inside(target))
+            })
+    };
+    for idx in 0..objects.len() {
+        let mut scanned = 0usize;
+        loop {
+            let total = objects[idx].sections.len() as usize;
+            if scanned >= total {
+                break;
+            }
+            let mut wanted: Vec<SymbolIndex> = vec![];
+            for (_, section) in objects[idx].sections.iter().skip(scanned) {
+                for (_, reloc) in section.relocations.iter() {
+                    let t = reloc.target_symbol;
+                    if !object_symbols[idx].contains_key(&t)
+                        && !wanted.contains(&t)
+                        && owner.get(&t).is_some_and(|&o| o < idx)
+                        && copyable(t)
+                    {
+                        wanted.push(t);
+                    }
+                }
+            }
+            scanned = total;
+            for t in wanted {
+                if object_symbols[idx].contains_key(&t) {
+                    continue;
+                }
+                let sym = &obj.symbols[t];
+                let section_index = sym.section.unwrap();
+                let section = &obj.sections[section_index];
+                let lead = if has_vftable_locator(obj, section, sym) { 4 } else { 0 };
+                let start = sym.address as u32 - lead;
+                let end = (sym.address + sym.size) as u32;
+                let off = (start as u64 - section.address) as usize;
+                let end_off = (end as u64 - section.address) as usize;
+                let data = if off >= section.data.len() {
+                    vec![]
+                } else {
+                    section.data[off..end_off.min(section.data.len())].to_vec()
+                };
+                let relocations = section
+                    .relocations
+                    .range(start..end)
+                    .map(|(addr, r)| {
+                        (
+                            addr - start,
+                            ObjReloc {
+                                kind: r.kind,
+                                target_symbol: r.target_symbol,
+                                addend: r.addend,
+                                module: r.module,
+                            },
+                        )
+                    })
+                    .collect_vec();
+                let out = &mut objects[idx];
+                let new_section = out.sections.next_section_index();
+                out.sections.push(ObjSection {
+                    name: section.name.clone(),
+                    kind: section.kind,
+                    address: 0,
+                    size: (end - start) as u64,
+                    data,
+                    align: default_section_align(obj.architecture, section),
+                    elf_index: new_section + 1,
+                    relocations: ObjRelocations::new(relocations)?,
+                    virtual_address: Some(start as u64),
+                    file_offset: section.file_offset + off as u64,
+                    section_known: true,
+                    splits: Default::default(),
+                    sub_regions: Vec::new(),
+                });
+                // The copied symbols: the COMDAT itself, and as statics whatever else lies in it.
+                for (si, s) in obj.symbols.for_section_range(section_index, start..end) {
+                    if s.section != Some(section_index)
+                        || object_symbols[idx].contains_key(&si)
+                        || (si != t
+                            && (s.address < sym.address
+                                || s.name.starts_with("pad_")
+                                || s.name.starts_with("gap_")))
+                    {
+                        continue;
+                    }
+                    let mut flags = s.flags;
+                    if si != t {
+                        flags.set_scope(ObjSymbolScope::Local);
+                    }
+                    let new_index = objects[idx].symbols.add_direct(ObjSymbol {
+                        name: s.name.clone(),
+                        demangled_name: s.demangled_name.clone(),
+                        address: s.address - start as u64,
+                        section: Some(new_section),
+                        size: s.size,
+                        size_known: s.size_known,
+                        flags,
+                        kind: s.kind,
+                        align: s.align,
+                        data_kind: s.data_kind,
+                        name_hash: s.name_hash,
+                        demangled_name_hash: s.demangled_name_hash,
+                    })?;
+                    object_symbols[idx].insert(si, new_index);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Linker-generated symbols to extern

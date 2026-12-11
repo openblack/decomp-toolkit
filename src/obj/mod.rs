@@ -123,6 +123,18 @@ pub struct ObjInfo {
     /// real section.
     pub pe_comment_directives: Vec<(Option<String>, Vec<u8>)>,
 
+    /// `add_references` from the config, `(unit, symbol)`: symbols a unit's object leaves
+    /// undefined although no relocation of its shows them (a reference of a COMDAT copy the
+    /// linker discarded, or one the compiler recorded in the symbol table alone).
+    pub pe_add_references: Vec<(String, String)>,
+    /// In a split object: where the image shows the definer of each undefined symbol was
+    /// loaded (its unit's place in the link order), by symbol name. The object lists them in
+    /// that order, so a linker searching libraries pulls their members as the original did.
+    pub pe_undefined_rank: std::collections::HashMap<String, u32>,
+    /// In a split object that is one import's thunk: the `__imp_` symbol it jumps through.
+    /// It is written as an import library member (see `write_coff_import_member`).
+    pub pe_import_thunk: Option<String>,
+
     /// `type:comment` split declarations `(name, start_va, end_va, owning unit)`,
     /// retained so `dtk coff split` round-trips them into the regenerated splits
     /// file. A `None` unit is a shared `Sections:` entry; `Some` is under a unit.
@@ -166,6 +178,9 @@ impl ObjInfo {
             pe_reloc_data: Vec::new(),
             pe_iat_slots: BTreeSet::new(),
             pe_comment_directives: Vec::new(),
+            pe_add_references: Vec::new(),
+            pe_undefined_rank: Default::default(),
+            pe_import_thunk: None,
             pe_comment_sections: Vec::new(),
             pe_metadata: None,
         }

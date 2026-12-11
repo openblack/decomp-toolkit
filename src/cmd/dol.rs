@@ -336,6 +336,9 @@ pub struct ModuleConfig {
     pub block_relocations: Vec<BlockRelocationConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_relocations: Vec<AddRelocationConfig>,
+    /// Symbols a unit's object references although none of its relocations shows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_references: Vec<AddReferenceConfig>,
     /// Process exception tables and zero out uninitialized data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_extab: Option<bool>,
@@ -406,6 +409,14 @@ pub struct BlockRelocationConfig {
     /// An optional end address for the (exclusive) range.
     /// Format: `section:address`, e.g. `.text:0x80001234`.
     pub end: Option<SectionAddressRef>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AddReferenceConfig {
+    /// The unit whose object references the symbol.
+    pub unit: String,
+    /// The symbol's name.
+    pub symbol: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

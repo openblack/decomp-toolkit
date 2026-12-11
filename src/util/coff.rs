@@ -417,11 +417,8 @@ fn comdat_tail_padding(obj: &ObjInfo, idx: ObjSectionIndex, section: &ObjSection
         .filter(|(_, s)| !s.flags.is_stripped() && s.kind != ObjSymbolKind::Section)
         .map(|(_, s)| s)
         .collect::<Vec<_>>();
-    let last_end = symbols
-        .iter()
-        .filter(|s| s.size_known && s.size > 0)
-        .map(|s| s.address + s.size)
-        .max()?;
+    let last_end =
+        symbols.iter().filter(|s| s.size_known && s.size > 0).map(|s| s.address + s.size).max()?;
     let section_end = section.address + section.size;
     if last_end >= section_end || section_end - last_end >= 4 {
         return None;
@@ -542,12 +539,216 @@ fn padding_aligned_starts(
     result
 }
 
+/// An import library member for the thunk object of `import` (`__imp_X`): the thunk, under
+/// the names the split gives it and the import's own, jumping through `__imp_X$iat` (the slot
+/// in the split's import address table), and `__imp_X` as a weak external aliasing that slot.
+/// A reference to the thunk or to `__imp_X` then pulls the member from its archive, as one
+/// did from the import library, and the thunk lands where the linker placed it.
+fn write_coff_import_member(obj: &ObjInfo, import: &str) -> Result<Vec<u8>> {
+    let (_, section) = obj.sections.iter().next().context("import thunk without a section")?;
+    let mut text = section.data.clone();
+    text[2..6].fill(0);
+    let mut names: Vec<String> = obj
+        .symbols
+        .iter()
+        .filter(|(_, s)| s.section.is_some() && s.kind == ObjSymbolKind::Function)
+        .map(|(_, s)| s.name.clone())
+        .collect();
+    names.push(import["__imp_".len()..].to_string());
+    names.sort();
+    names.dedup();
+
+    let mut strings: Vec<u8> = vec![0; 4];
+    let mut name_field = |name: &str| -> [u8; 8] {
+        let mut field = [0u8; 8];
+        if name.len() <= 8 {
+            field[..name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            field[4..].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        field
+    };
+    let mut symbols: Vec<u8> = Vec::new();
+    let symbol =
+        |symbols: &mut Vec<u8>, name: [u8; 8], section: i16, typ: u16, class: u8, aux: &[u8]| {
+            symbols.extend_from_slice(&name);
+            symbols.extend_from_slice(&0u32.to_le_bytes());
+            symbols.extend_from_slice(&section.to_le_bytes());
+            symbols.extend_from_slice(&typ.to_le_bytes());
+            symbols.push(class);
+            symbols.push((aux.len() / 18) as u8);
+            symbols.extend_from_slice(aux);
+        };
+    // .text section symbol and its definition record.
+    let mut aux = [0u8; 18];
+    aux[..4].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    aux[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let n = name_field(".text");
+    symbol(&mut symbols, n, 1, 0, 3, &aux);
+    for name in &names {
+        let n = name_field(name);
+        symbol(&mut symbols, n, 1, 0x20, 2, &[]);
+    }
+    let slot_index = 2 + names.len() as u32;
+    let n = name_field(&format!("{import}$iat"));
+    symbol(&mut symbols, n, 0, 0, 2, &[]);
+    // IMAGE_SYM_CLASS_WEAK_EXTERNAL, IMAGE_WEAK_EXTERN_SEARCH_ALIAS.
+    let mut aux = [0u8; 18];
+    aux[..4].copy_from_slice(&slot_index.to_le_bytes());
+    aux[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let n = name_field(import);
+    symbol(&mut symbols, n, 0, 0, 105, &aux);
+    let symbol_count = slot_index + 3;
+    let strings_len = strings.len() as u32;
+    strings[..4].copy_from_slice(&strings_len.to_le_bytes());
+
+    let data_pointer = 20 + 40;
+    let reloc_pointer = data_pointer + text.len() as u32;
+    let symbol_pointer = reloc_pointer + 10;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x14Cu16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&symbol_pointer.to_le_bytes());
+    out.extend_from_slice(&symbol_count.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(b".text\0\0\0");
+    for value in [0u32, 0, text.len() as u32, data_pointer, reloc_pointer, 0] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    // Code, execute, read, 1-byte aligned.
+    out.extend_from_slice(&0x6010_0020u32.to_le_bytes());
+    out.extend_from_slice(&text);
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&slot_index.to_le_bytes());
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(&symbols);
+    out.extend_from_slice(&strings);
+    Ok(out)
+}
+
+/// The order cl.exe lists an object's undefined externals in. It compiles the functions in order
+/// and lists each one's new references in reverse order of their first use; data a function is
+/// the first to need (a vftable, its RTTI, the functions in its slots) comes out just before that
+/// function, with its own references. The linker pulls library members in the order an object
+/// lists what it needs, so a split object lists them the way the compiler's did. `undefined`
+/// holds the symbols the object leaves undefined; the result is a permutation of it.
+fn cl_undefined_order(obj: &ObjInfo, undefined: &[u32]) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let wanted: HashSet<u32> = undefined.iter().copied().collect();
+    // Items: defined functions and objects, with their extents, in address order per section.
+    struct Item {
+        code: bool,
+        refs: Vec<u32>,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut item_of: HashMap<u32, usize> = HashMap::new();
+    for (idx, section) in obj.sections.iter() {
+        let code = section.kind == ObjSectionKind::Code;
+        let mut syms: Vec<(u32, u32)> = obj
+            .symbols
+            .for_section(idx)
+            .filter(|(_, s)| {
+                matches!(s.kind, ObjSymbolKind::Function | ObjSymbolKind::Object)
+                    && !s.name.starts_with("gap_")
+                    && !s.name.starts_with("pad_")
+                    && (code == (s.kind == ObjSymbolKind::Function) || !code)
+            })
+            .map(|(i, s)| (s.address as u32, i as u32))
+            .collect();
+        syms.sort_unstable();
+        syms.dedup_by_key(|(a, _)| *a);
+        let base = items.len();
+        for &(_, i) in &syms {
+            item_of.insert(i, items.len());
+            items.push(Item { code, refs: Vec::new() });
+        }
+        let starts: Vec<u32> = syms.iter().map(|(a, _)| *a).collect();
+        for (addr, reloc) in section.relocations.iter() {
+            // A vftable's chunk starts at its complete object locator, 4 bytes ahead of it.
+            let owner = starts.partition_point(|&s| s <= addr).checked_sub(1);
+            let owner = match owner {
+                Some(k)
+                    if !code
+                        && k + 1 < starts.len()
+                        && starts[k + 1] == addr + 4
+                        && obj.symbols[syms[k + 1].1].name.starts_with("??_7") =>
+                {
+                    Some(k + 1)
+                }
+                o => o,
+            };
+            if let Some(k) = owner {
+                items[base + k].refs.push(reloc.target_symbol);
+            }
+        }
+    }
+    let mut order: Vec<u32> = Vec::with_capacity(undefined.len());
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut done: HashSet<usize> = HashSet::new();
+    fn visit(
+        k: usize,
+        items: &[Item],
+        item_of: &HashMap<u32, usize>,
+        wanted: &HashSet<u32>,
+        done: &mut HashSet<usize>,
+        seen: &mut HashSet<u32>,
+        order: &mut Vec<u32>,
+    ) {
+        if !done.insert(k) {
+            return;
+        }
+        // Data this item is the first to need comes out ahead of it.
+        for &t in &items[k].refs {
+            if let Some(&j) = item_of.get(&t) {
+                if !items[j].code || !items[k].code {
+                    visit(j, items, item_of, wanted, done, seen, order);
+                }
+            }
+        }
+        let mut firsts: Vec<u32> = Vec::new();
+        for &t in &items[k].refs {
+            if wanted.contains(&t) && !firsts.contains(&t) {
+                firsts.push(t);
+            }
+        }
+        if items[k].code {
+            firsts.reverse();
+        }
+        for t in firsts {
+            if seen.insert(t) {
+                order.push(t);
+            }
+        }
+    }
+    for k in (0..items.len()).filter(|&k| items[k].code) {
+        visit(k, &items, &item_of, &wanted, &mut done, &mut seen, &mut order);
+    }
+    for k in 0..items.len() {
+        visit(k, &items, &item_of, &wanted, &mut done, &mut seen, &mut order);
+    }
+    for &s in undefined {
+        if seen.insert(s) {
+            order.push(s);
+        }
+    }
+    order
+}
+
 pub fn write_coff(
     obj: &ObjInfo,
     export_all: bool,
     function_sections: bool,
     function_comdat: bool,
 ) -> Result<Vec<u8>> {
+    if let Some(import) = &obj.pe_import_thunk {
+        return write_coff_import_member(obj, import);
+    }
     let mut out = WriteObject::new(BinaryFormat::Coff, Architecture::I386, Endianness::Little);
     // Disable object crate's auto leading-underscore mangling: it blindly
     // prepends '_' to every Text/Data symbol, which corrupts MSVC C++
@@ -674,7 +875,8 @@ pub fn write_coff(
         starts.extend(cuts);
         for (i, &start) in starts.iter().enumerate() {
             let end = starts.get(i + 1).copied().unwrap_or(section.size);
-            if aligned_starts.iter().any(|&(pad_start, next, _)| start == pad_start && end == next) {
+            if aligned_starts.iter().any(|&(pad_start, next, _)| start == pad_start && end == next)
+            {
                 continue;
             }
             let leader_offset = if vftable_starts.contains(&(start + 4)) { 4 } else { 0 };
@@ -728,8 +930,12 @@ pub fn write_coff(
         }
     }
 
-    // Add symbols and build symbol id map (indexed by SymbolIndex)
-    let mut symbol_ids: Vec<SymbolId> = Vec::with_capacity(obj.symbols.count() as usize);
+    // Add symbols and build symbol id map (indexed by SymbolIndex). Undefined
+    // externals are held back and written after the rest in cl.exe's order
+    // (see `cl_undefined_order`).
+    let mut symbol_ids: Vec<Option<SymbolId>> = Vec::with_capacity(obj.symbols.count() as usize);
+    let mut undefined: Vec<(u32, Symbol)> = Vec::new();
+    let mut slot_labels: Vec<(u32, Symbol)> = Vec::new();
     // (leader SymbolId, SectionId, selection) for each symbol that leads a
     // COMDAT, emitted as COMDAT groups after all symbols are added.
     let mut comdat_groups: Vec<(SymbolId, SectionId, ComdatKind)> = Vec::new();
@@ -743,7 +949,7 @@ pub fn write_coff(
     // relocations against them still resolve.
     let mut defined_by_name: std::collections::HashMap<Vec<u8>, SymbolId> =
         std::collections::HashMap::new();
-    for (_, sym) in obj.symbols.iter() {
+    for (sym_index, sym) in obj.symbols.iter() {
         // Resolve the symbol's chunk and chunk-relative value. Function
         // symbols that start a chunk land at value 0 in their own section;
         // mid-function labels get chunk-relative values.
@@ -835,7 +1041,14 @@ pub fn write_coff(
         } else if sym.flags.is_comdat() && leader_offset != 0 && sym_value == leader_offset {
             // A vftable whose chunk starts at its locator, as cl.exe emits it.
             Some(ComdatKind::Largest)
-        } else if sym.flags.is_comdat() {
+        } else if sym.flags.is_comdat()
+            || (sym.flags.is_weak()
+                && sym.kind == ObjSymbolKind::Function
+                && sym_value == 0
+                && matches!(sym_section, WriteSymbolSection::Section(_)))
+        {
+            // `scope:weak` is an inline function: a select-any COMDAT in COFF, which
+            // has no weak definitions (the weak external class is an alias record).
             Some(ComdatKind::Any)
         } else if function_comdat
             && function_sections
@@ -874,7 +1087,7 @@ pub fn write_coff(
             && !sym.name.is_empty()
         {
             if let Some(&existing) = defined_by_name.get(sym.name.as_bytes()) {
-                symbol_ids.push(existing);
+                symbol_ids.push(Some(existing));
                 continue;
             }
         }
@@ -890,16 +1103,47 @@ pub fn write_coff(
                 }
             }
         }
-        let sid = out.add_symbol(Symbol {
+        let symbol = Symbol {
             name: sym.name.as_bytes().to_vec(),
             value: sym_value,
             size: sym.size,
             kind,
             scope,
-            weak: sym.flags.0.contains(ObjSymbolFlags::Weak),
+            weak: sym.flags.0.contains(ObjSymbolFlags::Weak)
+                && !matches!(sym_section, WriteSymbolSection::Section(_)),
             section: sym_section,
             flags: SymbolFlags::None,
-        });
+        };
+        if matches!(sym_section, WriteSymbolSection::Undefined) {
+            undefined.push((sym_index, symbol));
+            symbol_ids.push(None);
+            continue;
+        }
+        // A vftable's chunk starts at its locator slot, which can carry a label of its
+        // own. The first symbol of a COMDAT section is its leader, so the label waits
+        // until the vftable's symbol is written: ahead of it, lib.exe rejects the
+        // object, lld can crash on it, and the vftable would not fold.
+        if leader_offset != 0 && sym_value < leader_offset {
+            slot_labels.push((sym_index, symbol));
+            symbol_ids.push(None);
+            continue;
+        }
+        // Likewise a label at the start of a function's COMDAT (the `??_E` alias of a
+        // `??_G`) waits for the function, which leads the section.
+        if comdat_kind.is_none()
+            && function_comdat
+            && function_sections
+            && sym_value == 0
+            && sym.kind == ObjSymbolKind::Unknown
+            && matches!(sym_section, WriteSymbolSection::Section(_))
+            && sym.section.and_then(|i| obj.sections.get(i)).map(|s| s.kind)
+                == Some(ObjSectionKind::Code)
+        {
+            slot_labels.push((sym_index, symbol));
+            symbol_ids.push(None);
+            continue;
+        }
+        let sid = out.add_symbol(symbol);
         if let Some(kind) = comdat_kind {
             if let WriteSymbolSection::Section(section_id) = sym_section {
                 // One leader per section: two symbols sharing a chunk's start
@@ -913,8 +1157,26 @@ pub fn write_coff(
         if matches!(sym_section, WriteSymbolSection::Section(_)) && !sym.name.is_empty() {
             defined_by_name.entry(sym.name.as_bytes().to_vec()).or_insert(sid);
         }
-        symbol_ids.push(sid);
+        symbol_ids.push(Some(sid));
     }
+    for (index, symbol) in slot_labels {
+        symbol_ids[index as usize] = Some(out.add_symbol(symbol));
+    }
+    let indices: Vec<u32> = undefined.iter().map(|(i, _)| *i).collect();
+    let mut pending: std::collections::HashMap<u32, Symbol> = undefined.into_iter().collect();
+    // Where the split knows the place of a symbol's definer in the image, that order wins
+    // over the compiler's: it is what makes a library search pull the members as it did.
+    let mut order = cl_undefined_order(obj, &indices);
+    order.sort_by_key(|&i| {
+        obj.pe_undefined_rank.get(&obj.symbols[i].name).copied().unwrap_or(u32::MAX)
+    });
+    for index in order {
+        if let Some(symbol) = pending.remove(&index) {
+            symbol_ids[index as usize] = Some(out.add_symbol(symbol));
+        }
+    }
+    let symbol_ids: Vec<SymbolId> =
+        symbol_ids.into_iter().map(|id| id.expect("every symbol written")).collect();
 
     // Any COMDAT chunk still without a leader (nothing starts it, or its only
     // symbol was a deduplicated name) gets a synthetic one.
@@ -2007,10 +2269,13 @@ mod tests {
             addend: 0,
             module: None,
         };
-        let rdata = section(".rdata", ObjSectionKind::ReadOnlyData, 0, vec![0; 24], vec![
-            (0, r4(3)),
-            (16, r4(4)),
-        ]);
+        let rdata = section(
+            ".rdata",
+            ObjSectionKind::ReadOnlyData,
+            0,
+            vec![0; 24],
+            vec![(0, r4(3)), (16, r4(4))],
+        );
         let mut rdata = rdata;
         rdata.align = 4;
         let rtti = section(".rdata$r", ObjSectionKind::ReadOnlyData, 1, vec![0; 16], vec![]);
@@ -2082,12 +2347,15 @@ mod tests {
                 (if name.starts_with("comdat_") { "comdat_".to_string() } else { name }, kind)
             })
             .collect();
-        assert_eq!(leaders, vec![
-            ("x".to_string(), ComdatKind::NoDuplicates),
-            ("g".to_string(), ComdatKind::Any),
-            ("comdat_".to_string(), ComdatKind::NoDuplicates),
-            ("s".to_string(), ComdatKind::Any),
-        ]);
+        assert_eq!(
+            leaders,
+            vec![
+                ("x".to_string(), ComdatKind::NoDuplicates),
+                ("g".to_string(), ComdatKind::Any),
+                ("comdat_".to_string(), ComdatKind::NoDuplicates),
+                ("s".to_string(), ComdatKind::Any),
+            ]
+        );
     }
 
     #[test]

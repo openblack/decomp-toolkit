@@ -670,7 +670,9 @@ mod fold_tests {
             Self { dir }
         }
 
-        fn fold(&self) -> Vec<u8> { self.fold_statics(&[]) }
+        fn fold(&self) -> Vec<u8> {
+            self.fold_statics(&[])
+        }
 
         fn fold_statics(&self, fold_static: &[&str]) -> Vec<u8> {
             fold(FoldArgs {
@@ -869,9 +871,8 @@ mod fold_tests {
 
     #[test]
     fn keeps_a_units_own_private_static_of_a_listed_name() {
-        let symbols = format!(
-            "alias = .text:0x1000; // type:function scope:local\n{GLOBAL_ELSEWHERE}"
-        );
+        let symbols =
+            format!("alias = .text:0x1000; // type:function scope:local\n{GLOBAL_ELSEWHERE}");
         let fixture = Fixture::new(true, true, &symbols);
         assert_eq!(
             fixture.fold_statics(&["alias"]),
@@ -1759,6 +1760,9 @@ fn load_analyze_coff(
             (None, None) => bail!("Blocked relocation must specify either source or target"),
         }
     }
+
+    obj.pe_add_references =
+        module_config.add_references.iter().map(|r| (r.unit.clone(), r.symbol.clone())).collect();
 
     // Apply add_relocations from config
     for reloc in &module_config.add_relocations {

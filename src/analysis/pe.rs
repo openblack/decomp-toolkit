@@ -194,9 +194,8 @@ fn detect_imports(obj: &mut ObjInfo, pe: &PeFile32, _data: &[u8]) -> Result<()> 
             .filter(|&i| {
                 d[i] == 0xFF
                     && d[i + 1] == 0x25
-                    && iat_map.contains_key(&u32::from_le_bytes(
-                        d[i + 2..i + 6].try_into().unwrap(),
-                    ))
+                    && iat_map
+                        .contains_key(&u32::from_le_bytes(d[i + 2..i + 6].try_into().unwrap()))
             })
             .collect();
 
