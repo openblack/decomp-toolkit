@@ -1190,6 +1190,8 @@ pub fn create_obj(result: &MapInfo) -> Result<ObjInfo> {
         pe_comment_directives: Vec::new(),
         pe_add_references: Vec::new(),
         pe_undefined_rank: Default::default(),
+        pe_common_address: Default::default(),
+        pe_common_symbols: Default::default(),
         pe_import_thunk: None,
         pe_comment_sections: Vec::new(),
         pe_metadata: None,

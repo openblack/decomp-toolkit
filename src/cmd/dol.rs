@@ -336,6 +336,11 @@ pub struct ModuleConfig {
     pub block_relocations: Vec<BlockRelocationConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_relocations: Vec<AddRelocationConfig>,
+    /// Symbols cl.exe declared COMMON (tentative definitions, static members of templates): a
+    /// unit's object that refers to one declares it, as the compiler's did, rather than leave
+    /// it undefined. The unit holding its bytes still defines it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common_symbols: Vec<String>,
     /// Symbols a unit's object references although none of its relocations shows them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_references: Vec<AddReferenceConfig>,

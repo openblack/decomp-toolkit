@@ -1975,6 +1975,32 @@ pub fn split_obj(
                         }
 
                         symbol_idxs.insert(reloc.target_symbol, out_sym_idx);
+                        // cl.exe declares a COMMON symbol (a tentative definition, a
+                        // template's static member) in every object that uses it, and the
+                        // linker keeps the first: a unit that refers to one of the config's
+                        // `common_symbols` declares it too.
+                        let common = obj.pe_common_symbols.contains(&target_sym.name)
+                            && target_sym.size_known
+                            && target_sym.size > 0;
+                        if common {
+                            out_obj
+                                .pe_common_address
+                                .insert(target_sym.name.clone(), target_sym.address);
+                            out_obj.symbols.add_direct(ObjSymbol {
+                                name: target_sym.name.clone(),
+                                demangled_name: target_sym.demangled_name.clone(),
+                                address: target_sym.align.unwrap_or(4) as u64,
+                                size: target_sym.size,
+                                size_known: true,
+                                flags: ObjSymbolFlagSet(
+                                    target_sym.flags.keep_flags() | ObjSymbolFlags::Common,
+                                ),
+                                kind: target_sym.kind,
+                                ..Default::default()
+                            })?;
+                            reloc.target_symbol = out_sym_idx;
+                            continue;
+                        }
                         out_obj.symbols.add_direct(ObjSymbol {
                             name: target_sym.name.clone(),
                             demangled_name: target_sym.demangled_name.clone(),
@@ -2102,7 +2128,29 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
         let Some(&i) = unit_index.get(unit.as_str()) else {
             bail!("add_references: unit '{unit}' not in link order");
         };
-        if !objects[i].symbols.iter().any(|(_, s)| s.name == *symbol) {
+        if objects[i].symbols.iter().any(|(_, s)| s.name == *symbol) {
+            continue;
+        }
+        // One of the `common_symbols`: the unit declares it.
+        let declared = obj
+            .pe_common_symbols
+            .contains(symbol)
+            .then(|| {
+                obj.symbols.iter().find(|(_, s)| s.name == *symbol && s.size_known && s.size > 0)
+            })
+            .flatten();
+        if let Some((_, target)) = declared {
+            objects[i].pe_common_address.insert(symbol.clone(), target.address);
+            objects[i].symbols.add_direct(ObjSymbol {
+                name: symbol.clone(),
+                address: target.align.unwrap_or(4) as u64,
+                size: target.size,
+                size_known: true,
+                flags: ObjSymbolFlagSet(target.flags.keep_flags() | ObjSymbolFlags::Common),
+                kind: target.kind,
+                ..Default::default()
+            })?;
+        } else {
             objects[i]
                 .symbols
                 .add_direct(ObjSymbol { name: symbol.clone(), ..Default::default() })?;

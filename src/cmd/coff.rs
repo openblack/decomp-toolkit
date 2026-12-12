@@ -1761,6 +1761,7 @@ fn load_analyze_coff(
         }
     }
 
+    obj.pe_common_symbols = module_config.common_symbols.iter().cloned().collect();
     obj.pe_add_references =
         module_config.add_references.iter().map(|r| (r.unit.clone(), r.symbol.clone())).collect();
 

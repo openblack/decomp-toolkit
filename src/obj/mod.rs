@@ -131,6 +131,12 @@ pub struct ObjInfo {
     /// loaded (its unit's place in the link order), by symbol name. The object lists them in
     /// that order, so a linker searching libraries pulls their members as the original did.
     pub pe_undefined_rank: std::collections::HashMap<String, u32>,
+    /// `common_symbols` from the config.
+    pub pe_common_symbols: std::collections::HashSet<String>,
+    /// In a split object: the image address of each COMMON symbol it declares, by name. link.exe
+    /// gave an object's COMMON symbols their storage from the last in its symbol table to the
+    /// first, so the object lists them from the highest address down.
+    pub pe_common_address: std::collections::HashMap<String, u64>,
     /// In a split object that is one import's thunk: the `__imp_` symbol it jumps through.
     /// It is written as an import library member (see `write_coff_import_member`).
     pub pe_import_thunk: Option<String>,
@@ -180,6 +186,8 @@ impl ObjInfo {
             pe_comment_directives: Vec::new(),
             pe_add_references: Vec::new(),
             pe_undefined_rank: Default::default(),
+            pe_common_address: Default::default(),
+            pe_common_symbols: Default::default(),
             pe_import_thunk: None,
             pe_comment_sections: Vec::new(),
             pe_metadata: None,

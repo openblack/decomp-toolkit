@@ -936,6 +936,7 @@ pub fn write_coff(
     let mut symbol_ids: Vec<Option<SymbolId>> = Vec::with_capacity(obj.symbols.count() as usize);
     let mut undefined: Vec<(u32, Symbol)> = Vec::new();
     let mut slot_labels: Vec<(u32, Symbol)> = Vec::new();
+    let mut commons: Vec<(u32, Symbol)> = Vec::new();
     // (leader SymbolId, SectionId, selection) for each symbol that leads a
     // COMDAT, emitted as COMDAT groups after all symbols are added.
     let mut comdat_groups: Vec<(SymbolId, SectionId, ComdatKind)> = Vec::new();
@@ -1119,6 +1120,11 @@ pub fn write_coff(
             symbol_ids.push(None);
             continue;
         }
+        if matches!(sym_section, WriteSymbolSection::Common) {
+            commons.push((sym_index, symbol));
+            symbol_ids.push(None);
+            continue;
+        }
         // A vftable's chunk starts at its locator slot, which can carry a label of its
         // own. The first symbol of a COMDAT section is its leader, so the label waits
         // until the vftable's symbol is written: ahead of it, lib.exe rejects the
@@ -1160,6 +1166,14 @@ pub fn write_coff(
         symbol_ids.push(Some(sid));
     }
     for (index, symbol) in slot_labels {
+        symbol_ids[index as usize] = Some(out.add_symbol(symbol));
+    }
+    // link.exe lays an object's COMMON symbols out from the last in its symbol table to the
+    // first: list them from the highest address in the image down.
+    commons.sort_by_key(|(i, _)| {
+        std::cmp::Reverse(obj.pe_common_address.get(&obj.symbols[*i].name).copied().unwrap_or(0))
+    });
+    for (index, symbol) in commons {
         symbol_ids[index as usize] = Some(out.add_symbol(symbol));
     }
     let indices: Vec<u32> = undefined.iter().map(|(i, _)| *i).collect();
