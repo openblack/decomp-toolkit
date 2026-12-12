@@ -115,6 +115,9 @@ pub struct ObjInfo {
     /// linker regenerates these, so their base relocations are not imported;
     /// delay-load slots are ordinary data and keep theirs.
     pub pe_iat_slots: BTreeSet<u32>,
+    /// PE: the DLL each import address table slot is bound to, by the slot's address, named
+    /// as the import directory names it.
+    pub pe_iat_dlls: std::collections::BTreeMap<u32, String>,
 
     /// Compiler comment strings extracted from the PE header slack via
     /// `type:comment` splits. Each entry is `(owning unit, literal bytes)`;
@@ -140,6 +143,8 @@ pub struct ObjInfo {
     /// In a split object that is one import's thunk: the `__imp_` symbol it jumps through.
     /// It is written as an import library member (see `write_coff_import_member`).
     pub pe_import_thunk: Option<String>,
+    /// In such an object: the DLL the import comes from, whose import library held the member.
+    pub pe_import_library: Option<String>,
 
     /// `type:comment` split declarations `(name, start_va, end_va, owning unit)`,
     /// retained so `dtk coff split` round-trips them into the regenerated splits
@@ -183,12 +188,14 @@ impl ObjInfo {
             unresolved_relocations: vec![],
             pe_reloc_data: Vec::new(),
             pe_iat_slots: BTreeSet::new(),
+            pe_iat_dlls: Default::default(),
             pe_comment_directives: Vec::new(),
             pe_add_references: Vec::new(),
             pe_undefined_rank: Default::default(),
             pe_common_address: Default::default(),
             pe_common_symbols: Default::default(),
             pe_import_thunk: None,
+            pe_import_library: None,
             pe_comment_sections: Vec::new(),
             pe_metadata: None,
         }

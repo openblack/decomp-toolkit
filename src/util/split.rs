@@ -2162,6 +2162,11 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
     for (i, object) in objects.iter_mut().enumerate().filter(|_| obj.module_id == 0) {
         if let Some(import) = import_thunk(object) {
             thunk_of.entry(import.clone()).or_insert(i);
+            object.pe_import_library = obj
+                .symbols
+                .iter()
+                .find(|(_, s)| s.name == import && s.section.is_some())
+                .and_then(|(_, s)| obj.pe_iat_dlls.get(&(s.address as u32)).cloned());
             object.pe_import_thunk = Some(import);
         }
     }

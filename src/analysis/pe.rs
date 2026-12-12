@@ -106,6 +106,13 @@ fn detect_imports(obj: &mut ObjInfo, pe: &PeFile32, _data: &[u8]) -> Result<()> 
         while let Ok(Some(thunk)) = thunk_iter.next::<ImageNtHeaders32>() {
             let iat_va = image_base + first_thunk_rva as u64 + iat_off as u64;
             obj.pe_iat_slots.insert(iat_va as u32);
+            if let Some(dll) = import_table
+                .name(desc.name.get(LE))
+                .ok()
+                .and_then(|n| std::str::from_utf8(n).ok())
+            {
+                obj.pe_iat_dlls.insert(iat_va as u32, dll.trim_end_matches('\0').to_string());
+            }
             let raw = thunk.raw() as u32;
             let sym_name = if raw & 0x8000_0000 != 0 {
                 // Ordinal import — name it by ordinal
