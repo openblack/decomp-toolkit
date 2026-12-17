@@ -938,6 +938,8 @@ pub fn write_coff(
     let mut symbol_ids: Vec<Option<SymbolId>> = Vec::with_capacity(obj.symbols.count() as usize);
     let mut undefined: Vec<(u32, Symbol)> = Vec::new();
     let mut slot_labels: Vec<(u32, Symbol)> = Vec::new();
+    let mut alias_labels: Vec<(u32, Symbol)> = Vec::new();
+    let mut weak_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut commons: Vec<(u32, Symbol)> = Vec::new();
     // (leader SymbolId, SectionId, selection) for each symbol that leads a
     // COMDAT, emitted as COMDAT groups after all symbols are added.
@@ -1136,16 +1138,45 @@ pub fn write_coff(
             symbol_ids.push(None);
             continue;
         }
-        // Likewise a label at the start of a function's COMDAT (the `??_E` alias of a
-        // `??_G`) waits for the function, which leads the section.
+        // cl.exe writes the `??_E` of a class without a vector deleting destructor as a weak
+        // external that defaults to its `??_G`: so does the split, which leaves the function
+        // one name for a comparison to size, whatever order the two come out in.
+        let code_label = sym.kind == ObjSymbolKind::Unknown
+            && matches!(sym_section, WriteSymbolSection::Section(_))
+            && sym.section.and_then(|i| obj.sections.get(i)).map(|s| s.kind)
+                == Some(ObjSectionKind::Code);
+        if code_label && sym.name.starts_with("??_E") {
+            let target = sym.section.and_then(|i| {
+                obj.symbols
+                    .at_section_address(i, sym.address as u32)
+                    .find(|(_, s)| {
+                        s.kind == ObjSymbolKind::Function
+                            && s.name.strip_prefix("??_G") == sym.name.strip_prefix("??_E")
+                    })
+                    .map(|(_, s)| s.name.clone())
+            });
+            if let Some(target) = target {
+                weak_aliases.push((sym.name.as_bytes().to_vec(), target.into_bytes()));
+                alias_labels.push((sym_index, Symbol {
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Linkage,
+                    weak: true,
+                    section: WriteSymbolSection::Undefined,
+                    ..symbol
+                }));
+                symbol_ids.push(None);
+                continue;
+            }
+        }
+        // Likewise a label at the start of a function's COMDAT waits for the function, which
+        // leads the section.
         if comdat_kind.is_none()
             && function_comdat
             && function_sections
             && sym_value == 0
-            && sym.kind == ObjSymbolKind::Unknown
-            && matches!(sym_section, WriteSymbolSection::Section(_))
-            && sym.section.and_then(|i| obj.sections.get(i)).map(|s| s.kind)
-                == Some(ObjSectionKind::Code)
+            && code_label
         {
             slot_labels.push((sym_index, symbol));
             symbol_ids.push(None);
@@ -1180,6 +1211,9 @@ pub fn write_coff(
             }
         };
         symbol_ids[index as usize] = Some(id);
+    }
+    for (index, symbol) in alias_labels {
+        symbol_ids[index as usize] = Some(out.add_symbol(symbol));
     }
     // link.exe lays an object's COMMON symbols out from the last in its symbol table to the
     // first: list them from the highest address in the image down.
@@ -1293,7 +1327,141 @@ pub fn write_coff(
         out.set_section_data(sid, data, 1);
     }
 
-    out.write().map(comdat_section_symbols_first).map_err(|e| anyhow::anyhow!("{e:?}"))
+    out.write()
+        .map(|data| weak_external_aliases(data, &weak_aliases))
+        .map(comdat_section_symbols_first)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
+/// Give each weak external named in `aliases` the auxiliary record that names its default, the
+/// way cl.exe writes an alias (`IMAGE_WEAK_EXTERN_SEARCH_LIBRARY`). The object crate writes the
+/// weak external class without one. Every index into the symbol table moves with the records
+/// added: relocations, line numbers and the auxiliary records that hold one.
+pub fn weak_external_aliases(mut data: Vec<u8>, aliases: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    const STATIC: u8 = 3;
+    const EXTERNAL: u8 = 2;
+    const FUNCTION: u8 = 101;
+    const WEAK_EXTERNAL: u8 = 105;
+    const SEARCH_LIBRARY: u32 = 2;
+    if aliases.is_empty() || data.len() < 20 {
+        return data;
+    }
+    let nsec = u16::from_le_bytes([data[2], data[3]]) as usize;
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    if symoff == 0 || nsym == 0 {
+        return data;
+    }
+    let strings = symoff + nsym * 18;
+    let name_of = |data: &[u8], o: usize| -> Vec<u8> {
+        if data[o..o + 4] == [0, 0, 0, 0] {
+            let at = strings + u32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap()) as usize;
+            let end = data[at..].iter().position(|&b| b == 0).map_or(data.len(), |n| at + n);
+            data[at..end].to_vec()
+        } else {
+            data[o..o + 8].iter().copied().take_while(|&b| b != 0).collect()
+        }
+    };
+    let default_of: std::collections::HashMap<&[u8], &[u8]> =
+        aliases.iter().map(|(a, t)| (a.as_slice(), t.as_slice())).collect();
+    // Old index of each primary record, and of the symbols a default may name.
+    let mut defined: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+    let mut wanted: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+    while i < nsym {
+        let o = symoff + i * 18;
+        let section = i16::from_le_bytes([data[o + 12], data[o + 13]]);
+        let class = data[o + 16];
+        let naux = data[o + 17] as usize;
+        let name = name_of(&data, o);
+        if class == EXTERNAL && section > 0 {
+            defined.entry(name).or_insert(i);
+        } else if (class == WEAK_EXTERNAL || class == EXTERNAL) && naux == 0 && section == 0 {
+            if let Some(target) = default_of.get(name.as_slice()) {
+                wanted.push((i, target.to_vec()));
+            }
+        }
+        i += 1 + naux;
+    }
+    let wanted: std::collections::HashMap<usize, usize> = wanted
+        .into_iter()
+        .filter_map(|(i, target)| defined.get(&target).map(|&t| (i, t)))
+        .collect();
+    if wanted.is_empty() {
+        return data;
+    }
+    let mut moved: Vec<u32> = Vec::with_capacity(nsym);
+    let mut table: Vec<u8> = Vec::with_capacity((nsym + wanted.len()) * 18);
+    let mut added: Vec<(usize, usize)> = Vec::new();
+    for i in 0..nsym {
+        moved.push((table.len() / 18) as u32);
+        let o = symoff + i * 18;
+        table.extend_from_slice(&data[o..o + 18]);
+        if let Some(&target) = wanted.get(&i) {
+            let at = table.len();
+            // The object crate writes an undefined symbol with the external class.
+            table[at - 2] = WEAK_EXTERNAL;
+            table[at - 1] = 1;
+            table.extend_from_slice(&[0u8; 18]);
+            added.push((at, target));
+        }
+    }
+    for (at, target) in added {
+        table[at..at + 4].copy_from_slice(&moved[target].to_le_bytes());
+        table[at + 4..at + 8].copy_from_slice(&SEARCH_LIBRARY.to_le_bytes());
+    }
+    let remap = |data: &mut [u8], at: usize| {
+        let index = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        if let Some(&to) = moved.get(index) {
+            data[at..at + 4].copy_from_slice(&to.to_le_bytes());
+        }
+    };
+    // The auxiliary records already there, by the old table.
+    let mut i = 0;
+    while i < nsym {
+        let o = symoff + i * 18;
+        let section = i16::from_le_bytes([data[o + 12], data[o + 13]]);
+        let ty = u16::from_le_bytes([data[o + 14], data[o + 15]]);
+        let class = data[o + 16];
+        let naux = data[o + 17] as usize;
+        if naux >= 1 {
+            let aux = moved[i] as usize * 18 + 18;
+            if class == WEAK_EXTERNAL {
+                remap(&mut table, aux);
+            } else if (class == EXTERNAL || class == STATIC) && ty >> 4 == 2 && section > 0 {
+                remap(&mut table, aux);
+                if table[aux + 12..aux + 16] != [0, 0, 0, 0] {
+                    remap(&mut table, aux + 12);
+                }
+            } else if class == FUNCTION
+                && &data[o..o + 4] == b".bf\0"
+                && table[aux + 12..aux + 16] != [0, 0, 0, 0]
+            {
+                remap(&mut table, aux + 12);
+            }
+        }
+        i += 1 + naux;
+    }
+    for sec in 0..nsec {
+        let h = 20 + sec * 40;
+        let relocs = u32::from_le_bytes(data[h + 24..h + 28].try_into().unwrap()) as usize;
+        let lines = u32::from_le_bytes(data[h + 28..h + 32].try_into().unwrap()) as usize;
+        let nrelocs = u16::from_le_bytes([data[h + 32], data[h + 33]]) as usize;
+        let nlines = u16::from_le_bytes([data[h + 34], data[h + 35]]) as usize;
+        for r in 0..nrelocs {
+            remap(&mut data, relocs + r * 10 + 4);
+        }
+        for l in 0..nlines {
+            let at = lines + l * 6;
+            if data[at + 4..at + 6] == [0, 0] {
+                remap(&mut data, at);
+            }
+        }
+    }
+    let count = (table.len() / 18) as u32;
+    data[12..16].copy_from_slice(&count.to_le_bytes());
+    data.splice(symoff..symoff + nsym * 18, table);
+    data
 }
 
 /// Put each COMDAT section's own symbol, then the symbol it is known by, ahead of the other

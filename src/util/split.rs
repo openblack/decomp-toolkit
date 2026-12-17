@@ -2385,12 +2385,28 @@ fn add_comdat_copies(
                     .collect_vec();
                 let out = &mut objects[idx];
                 let new_section = out.sections.next_section_index();
+                // cl.exe puts a class's RTTI records (base class descriptors and arrays, the
+                // hierarchy descriptor, the object locator) in `.rdata$r`, whatever the split
+                // calls the part of the image that kept them.
+                let rtti =
+                    ["??_R1", "??_R2", "??_R3", "??_R4"].iter().any(|p| sym.name.starts_with(p));
+                // It puts a string of nothing but zeros (the empty string) in `.bss`.
+                let zero_string = sym.name.starts_with("??_C@")
+                    && section.kind == ObjSectionKind::Data
+                    && relocations.is_empty()
+                    && data.iter().all(|&b| b == 0);
                 out.sections.push(ObjSection {
-                    name: section.name.clone(),
-                    kind: section.kind,
+                    name: if rtti && section.name == ".rdata" {
+                        ".rdata$r".to_string()
+                    } else if zero_string {
+                        ".bss".to_string()
+                    } else {
+                        section.name.clone()
+                    },
+                    kind: if zero_string { ObjSectionKind::Bss } else { section.kind },
                     address: 0,
                     size: (end - start) as u64,
-                    data,
+                    data: if zero_string { vec![] } else { data },
                     align: default_section_align(obj.architecture, section),
                     elf_index: new_section + 1,
                     relocations: ObjRelocations::new(relocations)?,
