@@ -543,7 +543,7 @@ fn padding_aligned_starts(
 }
 
 /// An import library member for the thunk object of `import` (`__imp_X`): the thunk, under
-/// the names the split gives it and the import's own, jumping through `__imp_X$iat` (the slot
+/// the names the split gives it, jumping through `__imp_X$iat` (the slot
 /// in the split's import address table), and `__imp_X` as a weak external aliasing that slot.
 /// A reference to the thunk or to `__imp_X` then pulls the member from its archive, as one
 /// did from the import library, and the thunk lands where the linker placed it.
@@ -557,7 +557,6 @@ fn write_coff_import_member(obj: &ObjInfo, import: &str) -> Result<Vec<u8>> {
         .filter(|(_, s)| s.section.is_some() && s.kind == ObjSymbolKind::Function)
         .map(|(_, s)| s.name.clone())
         .collect();
-    names.push(import["__imp_".len()..].to_string());
     names.sort();
     names.dedup();
 
@@ -1169,7 +1168,18 @@ pub fn write_coff(
         symbol_ids.push(Some(sid));
     }
     for (index, symbol) in slot_labels {
-        symbol_ids[index as usize] = Some(out.add_symbol(symbol));
+        // The same name can head the chunk as its leader too (a label recorded beside a
+        // function): one symbol serves both, as when it is written in place.
+        let id = match defined_by_name.get(&symbol.name) {
+            Some(&existing) if !symbol.name.is_empty() => existing,
+            _ => {
+                let name = symbol.name.clone();
+                let id = out.add_symbol(symbol);
+                defined_by_name.entry(name).or_insert(id);
+                id
+            }
+        };
+        symbol_ids[index as usize] = Some(id);
     }
     // link.exe lays an object's COMMON symbols out from the last in its symbol table to the
     // first: list them from the highest address in the image down.

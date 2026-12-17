@@ -2319,7 +2319,10 @@ fn add_comdat_copies(
                 let target = &obj.symbols[r.target_symbol];
                 // Another complete object locator: several vftables recorded as one.
                 let locator = addr > start && target.name.starts_with("??_R4");
-                !locator && (global(target) || inside(target))
+                // A placeholder name is the split's own: the unit holding the target may be
+                // linked from source, which does not define it under that name.
+                let named = inside(target) || !crate::util::config::is_auto_symbol(target);
+                !locator && named && (global(target) || inside(target))
             })
     };
     for idx in 0..objects.len() {
