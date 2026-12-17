@@ -3,7 +3,7 @@ use flagset::Flags as _;
 use object::{
     LittleEndian as LE,
     pe::ImageNtHeaders32,
-    read::pe::{ImageNtHeaders, ImageThunkData, PeFile32},
+    read::pe::{ImageNtHeaders, ImageThunkData, ImportTable, PeFile32},
 };
 
 use crate::obj::{
@@ -76,7 +76,7 @@ fn label_entry_point(obj: &mut ObjInfo, pe: &PeFile32) -> Result<()> {
 
 // ── Import table ─────────────────────────────────────────────────────────────
 
-fn detect_imports(obj: &mut ObjInfo, pe: &PeFile32, _data: &[u8]) -> Result<()> {
+fn detect_imports(obj: &mut ObjInfo, pe: &PeFile32, data: &[u8]) -> Result<()> {
     let image_base = pe.nt_headers().optional_header().image_base.get(LE) as u64;
 
     let Ok(Some(import_table)) = pe.import_table() else {
@@ -98,7 +98,16 @@ fn detect_imports(obj: &mut ObjInfo, pe: &PeFile32, _data: &[u8]) -> Result<()> 
             if oft != 0 { oft } else { first_thunk_rva }
         };
 
-        let Ok(mut thunk_iter) = import_table.thunks(lookup_rva) else {
+        // A rebuilt import directory can sit in a section of its own while its thunks stay
+        // in the image's first one: read them where they are.
+        let Ok(mut thunk_iter) = import_table.thunks(lookup_rva).or_else(|e| {
+            pe.section_table()
+                .pe_data_containing(data, lookup_rva)
+                .ok_or(e)
+                .and_then(|(section, address)| {
+                    ImportTable::new(section, address, lookup_rva).thunks(lookup_rva)
+                })
+        }) else {
             continue;
         };
         let mut iat_off = 0u32;
