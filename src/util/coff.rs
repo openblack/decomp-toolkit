@@ -417,8 +417,11 @@ fn comdat_tail_padding(obj: &ObjInfo, idx: ObjSectionIndex, section: &ObjSection
         .filter(|(_, s)| !s.flags.is_stripped() && s.kind != ObjSymbolKind::Section)
         .map(|(_, s)| s)
         .collect::<Vec<_>>();
-    let last_end =
-        symbols.iter().filter(|s| s.size_known && s.size > 0).map(|s| s.address + s.size).max()?;
+    let last_end = symbols
+        .iter()
+        .filter(|s| s.size_known && s.size > 0)
+        .map(|s| s.address + s.size)
+        .max()?;
     let section_end = section.address + section.size;
     if last_end >= section_end || section_end - last_end >= 4 {
         return None;
@@ -621,8 +624,9 @@ fn write_coff_import_member(obj: &ObjInfo, import: &str) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    // Code, execute, read, 1-byte aligned.
-    out.extend_from_slice(&0x6010_0020u32.to_le_bytes());
+    // Code, execute, read, aligned as the section says (a power of two up to 8192).
+    let align_bits = (section.align.max(1).trailing_zeros() + 1).min(14);
+    out.extend_from_slice(&(0x6000_0020u32 | (align_bits << 20)).to_le_bytes());
     out.extend_from_slice(&text);
     out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&slot_index.to_le_bytes());
@@ -659,7 +663,7 @@ fn cl_undefined_order(obj: &ObjInfo, undefined: &[u32]) -> Vec<u32> {
                     && !s.name.starts_with("pad_")
                     && (code == (s.kind == ObjSymbolKind::Function) || !code)
             })
-            .map(|(i, s)| (s.address as u32, i as u32))
+            .map(|(i, s)| (s.address as u32, i))
             .collect();
         syms.sort_unstable();
         syms.dedup_by_key(|(a, _)| *a);
@@ -875,8 +879,7 @@ pub fn write_coff(
         starts.extend(cuts);
         for (i, &start) in starts.iter().enumerate() {
             let end = starts.get(i + 1).copied().unwrap_or(section.size);
-            if aligned_starts.iter().any(|&(pad_start, next, _)| start == pad_start && end == next)
-            {
+            if aligned_starts.iter().any(|&(pad_start, next, _)| start == pad_start && end == next) {
                 continue;
             }
             let leader_offset = if vftable_starts.contains(&(start + 4)) { 4 } else { 0 };
@@ -2361,15 +2364,12 @@ mod tests {
                 (if name.starts_with("comdat_") { "comdat_".to_string() } else { name }, kind)
             })
             .collect();
-        assert_eq!(
-            leaders,
-            vec![
-                ("x".to_string(), ComdatKind::NoDuplicates),
-                ("g".to_string(), ComdatKind::Any),
-                ("comdat_".to_string(), ComdatKind::NoDuplicates),
-                ("s".to_string(), ComdatKind::Any),
-            ]
-        );
+        assert_eq!(leaders, vec![
+            ("x".to_string(), ComdatKind::NoDuplicates),
+            ("g".to_string(), ComdatKind::Any),
+            ("comdat_".to_string(), ComdatKind::NoDuplicates),
+            ("s".to_string(), ComdatKind::Any),
+        ]);
     }
 
     #[test]

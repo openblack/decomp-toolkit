@@ -1726,8 +1726,14 @@ pub fn split_obj(
 
             let split_end = SectionAddress::new(section_index, split.end);
             let next_addr = split_iter.peek().map(|&(addr, _)| addr).unwrap_or(section_end);
+            // Padding between splits is left out: zeros, or in code the int3 the linker
+            // fills alignment with.
+            let code = section.kind == ObjSectionKind::Code;
             if next_addr > split_end
-                && section.data_range(split_end.address, next_addr.address)?.iter().any(|&b| b != 0)
+                && section
+                    .data_range(split_end.address, next_addr.address)?
+                    .iter()
+                    .any(|&b| b != 0 && !(code && b == 0xCC))
             {
                 bail!(
                     "Unsplit data in {} from {} {} to next split {}",
@@ -2168,6 +2174,23 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
                 .find(|(_, s)| s.name == import && s.section.is_some())
                 .and_then(|(_, s)| obj.pe_iat_dlls.get(&(s.address as u32)).cloned());
             object.pe_import_thunk = Some(import);
+            // A thunk the image set off from what precedes it by int3 padding began on a
+            // boundary of its own: the member asks for that alignment, so the linker pads
+            // again. One that follows another thunk directly asks for none.
+            let unit = &obj.link_order[i].name;
+            let padded = obj.sections.iter().any(|(_, s)| {
+                s.kind == ObjSectionKind::Code
+                    && s.splits.iter().any(|(address, split)| {
+                        split.unit == *unit
+                            && address % 16 == 0
+                            && (address as u64) > s.address
+                            && s.data.get((address as u64 - s.address - 1) as usize)
+                                == Some(&0xCC)
+                    })
+            });
+            if let Some((_, section)) = object.sections.iter_mut().next() {
+                section.align = if padded { 16 } else { 1 };
+            }
         }
     }
     for object in objects.iter_mut() {
