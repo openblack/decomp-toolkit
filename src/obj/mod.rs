@@ -145,6 +145,10 @@ pub struct ObjInfo {
     pub pe_import_thunk: Option<String>,
     /// In such an object: the DLL the import comes from, whose import library held the member.
     pub pe_import_library: Option<String>,
+    /// PE: a unit the split made for bytes no unit claims which a link that searches libraries
+    /// produces by itself: padding the next object's alignment makes, and the COMMON symbols
+    /// it lays out after `.bss`. Such a link leaves the object out.
+    pub pe_linker_made: bool,
 
     /// `type:comment` split declarations `(name, start_va, end_va, owning unit)`,
     /// retained so `dtk coff split` round-trips them into the regenerated splits
@@ -196,6 +200,7 @@ impl ObjInfo {
             pe_common_symbols: Default::default(),
             pe_import_thunk: None,
             pe_import_library: None,
+            pe_linker_made: false,
             pe_comment_sections: Vec::new(),
             pe_metadata: None,
         }

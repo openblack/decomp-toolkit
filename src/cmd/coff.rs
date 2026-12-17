@@ -2508,6 +2508,7 @@ fn split_write_coff(
             code_size: split_obj.code_size(),
             data_size: split_obj.data_size(),
             import_library: split_obj.pe_import_library.clone(),
+            linker_made: split_obj.pe_linker_made,
         });
         if let Some(parent) = out_path.parent() {
             if created_dirs.insert(parent.to_owned()) {
@@ -2551,6 +2552,7 @@ fn split_write_coff(
                 code_size: 0,
                 data_size: 0,
                 import_library: None,
+                linker_made: false,
             },
         );
         module.obj.link_order.insert(

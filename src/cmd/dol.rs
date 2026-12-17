@@ -489,6 +489,10 @@ pub struct OutputUnit {
     /// library held it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_library: Option<String>,
+    /// PE: the linker makes this unit's bytes itself when it searches libraries (alignment
+    /// padding, COMMON symbols): such a link leaves its object out.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub linker_made: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1149,6 +1153,7 @@ fn split_write_obj(
             code_size: split_obj.code_size(),
             data_size: split_obj.data_size(),
             import_library: None,
+            linker_made: false,
         });
         if let Some(parent) = out_path.parent() {
             DirBuilder::new().recursive(true).create(parent)?;
