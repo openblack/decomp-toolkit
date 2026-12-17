@@ -31,6 +31,9 @@ pub struct X86FunctionSizeData {
     /// the volatile guessed sizes they depend on are finalized first and the
     /// split is idempotent.
     pub abs32_candidates: Vec<(SectionIndex, u32, u32)>,
+    /// The candidates that are instruction immediates (src_section, operand_va), as opposed
+    /// to memory displacements.
+    pub abs32_immediates: BTreeSet<(SectionIndex, u32)>,
     /// Operand VAs of exception-registration accesses (`mov eax, fs:[0]`,
     /// `mov fs:[0], esp`). cl emits these against the absolute symbol
     /// `__except_list`; the linked image only shows a 0 displacement.
@@ -146,6 +149,7 @@ pub fn analyze_x86_functions(obj: &mut ObjInfo) -> Result<X86FunctionSizeData> {
     // Abs32 references are only *collected* here; resolution to relocations is
     // deferred until after the size passes (see resolve_abs32_candidates).
     let mut abs32_candidates: Vec<(SectionIndex, u32, u32)> = Vec::new();
+    let mut abs32_immediates: BTreeSet<(SectionIndex, u32)> = BTreeSet::new();
     let mut except_list_sites: Vec<(SectionIndex, u32)> = Vec::new();
     let mut data_scanned = false;
 
@@ -257,7 +261,15 @@ pub fn analyze_x86_functions(obj: &mut ObjInfo) -> Result<X86FunctionSizeData> {
                 // only place such references can be reconstructed. Conservative:
                 // resolves to an existing symbol only (see add_abs32).
                 let co = decoder.get_constant_offsets(&instr);
-                scan_abs32(&mut abs32_candidates, sec_idx, pc, &instr, &co, img_lo..img_hi);
+                scan_abs32(
+                    &mut abs32_candidates,
+                    &mut abs32_immediates,
+                    sec_idx,
+                    pc,
+                    &instr,
+                    &co,
+                    img_lo..img_hi,
+                );
                 if is_except_list_access(&instr, &co) {
                     except_list_sites.push((sec_idx, pc + co.displacement_offset() as u32));
                 }
@@ -688,6 +700,7 @@ pub fn analyze_x86_functions(obj: &mut ObjInfo) -> Result<X86FunctionSizeData> {
         fn_tables,
         code_snap,
         abs32_candidates,
+        abs32_immediates,
         except_list_sites,
     })
 }
@@ -703,6 +716,7 @@ pub fn compute_x86_function_sizes(obj: &mut ObjInfo, data: X86FunctionSizeData) 
         fn_tables,
         code_snap,
         abs32_candidates: _,
+        abs32_immediates: _,
         except_list_sites: _,
     } = data;
 
@@ -1059,6 +1073,7 @@ fn decode_valid(va: u32, code_snap: &[(SectionIndex, u64, Vec<u8>)]) -> bool {
 /// no per-opcode special-casing is needed.
 fn scan_abs32(
     candidates: &mut Vec<(SectionIndex, u32, u32)>,
+    immediates: &mut BTreeSet<(SectionIndex, u32)>,
     src_sec: SectionIndex,
     pc: u32,
     instr: &Instruction,
@@ -1071,6 +1086,7 @@ fn scan_abs32(
         let target = instr.immediate32();
         if in_image(target) {
             candidates.push((src_sec, pc + co.immediate_offset() as u32, target));
+            immediates.insert((src_sec, pc + co.immediate_offset() as u32));
         }
     }
     // 32-bit memory displacement. With no base/index register the displacement
@@ -1120,6 +1136,7 @@ fn is_except_list_access(instr: &Instruction, co: &ConstantOffsets) -> bool {
 pub fn resolve_abs32_candidates(
     obj: &mut ObjInfo,
     candidates: &[(SectionIndex, u32, u32)],
+    immediates: &BTreeSet<(SectionIndex, u32)>,
 ) -> Result<u32> {
     // Unit owning `addr` in `sec`, if any split contains it.
     let unit_at = |obj: &ObjInfo, sec: SectionIndex, addr: u32| -> Option<String> {
@@ -1162,6 +1179,14 @@ pub fn resolve_abs32_candidates(
         let Some((target_symbol, addend)) = resolved else {
             continue;
         };
+        // An immediate that lands inside a function is a number: code takes a function's
+        // address at its start, and reaches a table inside one through a displacement.
+        if addend != 0
+            && obj.sections[tgt_sec].kind == ObjSectionKind::Code
+            && immediates.contains(&(src_sec, operand_va))
+        {
+            continue;
+        }
         // Cross-unit reconciliation: a file-local or auto-named target can't be
         // referenced from another unit, so leave the operand raw.
         let sym = &obj.symbols[target_symbol];
