@@ -1293,7 +1293,152 @@ pub fn write_coff(
         out.set_section_data(sid, data, 1);
     }
 
-    out.write().map_err(|e| anyhow::anyhow!("{e:?}"))
+    out.write().map(comdat_section_symbols_first).map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
+/// Put each COMDAT section's own symbol, then the symbol it is known by, ahead of the other
+/// symbols defined in the section.
+///
+/// link.exe and lib.exe take the first two symbols that name a COMDAT section for those and
+/// reject an object where they are not (LNK1143). A name that the image places on a function
+/// of another name, written ahead of that function or as a label ahead of its symbol,
+/// breaks this. The symbol table
+/// is rewritten in the new order, with every index into it: relocations, line numbers, and
+/// the auxiliary records of weak externals, functions and `.bf`.
+pub fn comdat_section_symbols_first(mut data: Vec<u8>) -> Vec<u8> {
+    const IMAGE_SCN_LNK_COMDAT: u32 = 0x1000;
+    const STATIC: u8 = 3;
+    const EXTERNAL: u8 = 2;
+    const FUNCTION: u8 = 101;
+    const WEAK_EXTERNAL: u8 = 105;
+    if data.len() < 20 {
+        return data;
+    }
+    let nsec = u16::from_le_bytes([data[2], data[3]]) as usize;
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    if symoff == 0 || nsym == 0 {
+        return data;
+    }
+    let comdat = |data: &[u8], section: i16| -> bool {
+        section > 0 && (section as usize) <= nsec && {
+            let h = 20 + (section as usize - 1) * 40;
+            u32::from_le_bytes(data[h + 36..h + 40].try_into().unwrap()) & IMAGE_SCN_LNK_COMDAT
+                != 0
+        }
+    };
+    // Primary records: (index, section, class, type, value, auxiliary count).
+    let mut primaries: Vec<(usize, i16, u8, u16, u32, usize)> = Vec::new();
+    let mut i = 0;
+    while i < nsym {
+        let o = symoff + i * 18;
+        let value = u32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap());
+        let section = i16::from_le_bytes([data[o + 12], data[o + 13]]);
+        let ty = u16::from_le_bytes([data[o + 14], data[o + 15]]);
+        let naux = data[o + 17] as usize;
+        primaries.push((i, section, data[o + 16], ty, value, naux));
+        i += 1 + naux;
+    }
+    let mut section_symbol: std::collections::HashMap<i16, usize> = Default::default();
+    for &(index, section, class, ty, value, naux) in &primaries {
+        if class == STATIC && ty == 0 && value == 0 && naux >= 1 && comdat(&data, section) {
+            section_symbol.entry(section).or_insert(index);
+        }
+    }
+    // The symbol the COMDAT is known by follows: the first external or static one after it.
+    let mut leader: std::collections::HashMap<i16, usize> = Default::default();
+    for &(index, section, class, _, _, _) in &primaries {
+        if (class == EXTERNAL || class == STATIC)
+            && section_symbol.get(&section).is_some_and(|&symbol| symbol < index)
+        {
+            leader.entry(section).or_insert(index);
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(primaries.len());
+    let mut placed: std::collections::HashSet<usize> = Default::default();
+    let mut changed = false;
+    for &(index, section, _, _, _, _) in &primaries {
+        if placed.contains(&index) {
+            continue;
+        }
+        if let Some(&symbol) = section_symbol.get(&section) {
+            for head in [Some(symbol), leader.get(&section).copied()].into_iter().flatten() {
+                if placed.insert(head) {
+                    order.push(head);
+                    changed |= head != index;
+                }
+            }
+        }
+        if placed.insert(index) {
+            order.push(index);
+        }
+    }
+    if !changed {
+        return data;
+    }
+    let naux_of: std::collections::HashMap<usize, usize> =
+        primaries.iter().map(|p| (p.0, p.5)).collect();
+    let mut moved: std::collections::HashMap<u32, u32> = Default::default();
+    let mut table: Vec<u8> = Vec::with_capacity(nsym * 18);
+    for &index in &order {
+        let count = 1 + naux_of[&index];
+        for k in 0..count {
+            moved.insert((index + k) as u32, (table.len() / 18) as u32);
+            let o = symoff + (index + k) * 18;
+            table.extend_from_slice(&data[o..o + 18]);
+        }
+    }
+    data[symoff..symoff + nsym * 18].copy_from_slice(&table);
+    let remap = |data: &mut [u8], at: usize| {
+        let index = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        if let Some(&to) = moved.get(&index) {
+            data[at..at + 4].copy_from_slice(&to.to_le_bytes());
+        }
+    };
+    let mut i = 0;
+    while i < nsym {
+        let o = symoff + i * 18;
+        let section = i16::from_le_bytes([data[o + 12], data[o + 13]]);
+        let ty = u16::from_le_bytes([data[o + 14], data[o + 15]]);
+        let class = data[o + 16];
+        let naux = data[o + 17] as usize;
+        if naux >= 1 {
+            let aux = o + 18;
+            if class == WEAK_EXTERNAL {
+                remap(&mut data, aux);
+            } else if (class == EXTERNAL || class == STATIC) && ty >> 4 == 2 && section > 0 {
+                // Function definition: its `.bf` and the next function.
+                remap(&mut data, aux);
+                if data[aux + 12..aux + 16] != [0, 0, 0, 0] {
+                    remap(&mut data, aux + 12);
+                }
+            } else if class == FUNCTION
+                && &data[o..o + 4] == b".bf\0"
+                && data[aux + 12..aux + 16] != [0, 0, 0, 0]
+            {
+                remap(&mut data, aux + 12);
+            }
+        }
+        i += 1 + naux;
+    }
+    for sec in 0..nsec {
+        let h = 20 + sec * 40;
+        let relocs = u32::from_le_bytes(data[h + 24..h + 28].try_into().unwrap()) as usize;
+        let lines = u32::from_le_bytes(data[h + 28..h + 32].try_into().unwrap()) as usize;
+        let nrelocs = u16::from_le_bytes([data[h + 32], data[h + 33]]) as usize;
+        let nlines = u16::from_le_bytes([data[h + 34], data[h + 35]]) as usize;
+        for r in 0..nrelocs {
+            remap(&mut data, relocs + r * 10 + 4);
+        }
+        for l in 0..nlines {
+            let at = lines + l * 6;
+            // A line number of 0 holds the index of the function's symbol.
+            if data[at + 4..at + 6] == [0, 0] {
+                remap(&mut data, at);
+            }
+        }
+    }
+    data
 }
 
 /// Build a COFF object whose sole content is a `.drectve` section carrying one

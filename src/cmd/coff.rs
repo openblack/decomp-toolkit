@@ -100,6 +100,10 @@ pub struct FoldArgs {
     /// static function that /OPT:ICF folded across units onto the copy the symbols file
     /// names as a global function (repeatable)
     fold_static: Vec<String>,
+    #[argp(option, long = "needs", from_str_fn(crate::util::path::native_path))]
+    /// the unit's split object: the folded object lists the symbols it leaves undefined in
+    /// that object's order, and those only that object lists after them
+    needs: Option<Utf8NativePathBuf>,
 }
 
 #[derive(FromArgs, PartialEq, Eq, Debug)]
@@ -255,6 +259,7 @@ fn fold(args: FoldArgs) -> Result<()> {
 
     // Splits file: the unit's address ranges, any section.
     let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut range_sections: Vec<(String, u32)> = Vec::new();
     let mut in_unit = false;
     for line in fs::read_to_string(splits_path.to_native())?.lines() {
         if !line.starts_with(['\t', ' ']) {
@@ -275,6 +280,8 @@ fn fold(args: FoldArgs) -> Result<()> {
         }
         if let (Some(s), Some(e)) = (start, end) {
             ranges.push((s, e));
+            range_sections
+                .push((line.split_whitespace().next().unwrap_or_default().to_string(), s));
         }
     }
     if ranges.is_empty() {
@@ -361,6 +368,7 @@ fn fold(args: FoldArgs) -> Result<()> {
     }
 
     let mut folded_out = 0usize;
+    let mut folded_out_records: Vec<usize> = Vec::new();
     let mut aliased = 0usize;
     let mut globalized = 0usize;
     for (o, name, _, section, class, _) in &records {
@@ -446,6 +454,7 @@ fn fold(args: FoldArgs) -> Result<()> {
                 data[o + 16] = IMAGE_SYM_CLASS_EXTERNAL;
             }
             debug!("fold {} out of {}", name, args.object);
+            folded_out_records.push(*o);
             folded_out += 1;
         }
         removed.insert(sec);
@@ -573,6 +582,27 @@ fn fold(args: FoldArgs) -> Result<()> {
         }
     }
 
+    if args.needs.is_some() {
+        data = weaken_references(data, &folded_out_records);
+    }
+    if let Some(needs) = &args.needs {
+        let split = fs::read(needs).with_context(|| format!("Failed to read {}", needs))?;
+        // Only the references the configuration gives the unit are added: whatever else
+        // the split object alone lists is its own name for something the unit reaches
+        // otherwise.
+        let added: HashSet<&str> = module_config
+            .add_references
+            .iter()
+            .filter(|r| r.unit == args.unit)
+            .map(|r| r.symbol.as_str())
+            .collect();
+        let address_of = |name: &str| -> Option<u32> { Some(by_name.get(name)?.first()?.address) };
+        data = define_placeholders(data, &split, &range_sections, &primary_at);
+        data = order_needs(data, &split, &added, &address_of);
+    }
+
+    data = crate::util::coff::comdat_section_symbols_first(data);
+
     let out = args.output.as_ref().unwrap_or(&args.object);
     fs::write(out, &data).with_context(|| format!("Failed to write {}", out))?;
     info!(
@@ -581,6 +611,320 @@ fn fold(args: FoldArgs) -> Result<()> {
         out, folded_out, aliased, globalized, synthesized, exports_removed
     );
     Ok(())
+}
+
+/// Names of the symbol records of a COFF object, with each record's offset, value, section,
+/// class and auxiliary count.
+fn coff_symbol_records(data: &[u8]) -> Vec<(usize, String, u32, i16, u8, u8)> {
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let stroff = symoff + nsym * 18;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < nsym {
+        let o = symoff + i * 18;
+        let name = if data[o..o + 4] == [0, 0, 0, 0] {
+            let so = u32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap()) as usize;
+            let s = &data[stroff + so..];
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            String::from_utf8_lossy(&s[..end]).into_owned()
+        } else {
+            let s = &data[o..o + 8];
+            let end = s.iter().position(|&b| b == 0).unwrap_or(8);
+            String::from_utf8_lossy(&s[..end]).into_owned()
+        };
+        let value = u32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap());
+        let section = i16::from_le_bytes([data[o + 12], data[o + 13]]);
+        out.push((o, name, value, section, data[o + 16], data[o + 17]));
+        i += 1 + data[o + 17] as usize;
+    }
+    out
+}
+
+/// Turn the undefined records at `offsets` into weak externals that no library is searched
+/// for.
+///
+/// The object defined these functions before the fold moved them onto another unit's copy,
+/// so the original link never went looking for them: a plain reference would load the
+/// member that holds the copy as soon as this object is read, ahead of its turn. A weak
+/// external of each name is added at the end of the table for the relocations to use, and
+/// the record itself is left an absolute placeholder; the copy's definition replaces the
+/// weak external when its member is loaded. The default is the linker's own
+/// `___ImageBase`: one every object can share, as lld requires of a weak external's
+/// default, and that no library is searched for.
+fn weaken_references(mut data: Vec<u8>, offsets: &[usize]) -> Vec<u8> {
+    const IMAGE_SYM_ABSOLUTE: i16 = -1;
+    const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+    const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+    const IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY: u32 = 1;
+    if offsets.is_empty() {
+        return data;
+    }
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let stroff = symoff + nsym * 18;
+    let strsize = u32::from_le_bytes(data[stroff..stroff + 4].try_into().unwrap()) as usize;
+    let mut new_records: Vec<u8> = Vec::new();
+    let mut moved: HashMap<u32, u32> = HashMap::new();
+    const DEFAULT: &[u8] = b"___ImageBase\0";
+    let default = nsym as u32;
+    let mut rec = [0u8; 18];
+    rec[4..8].copy_from_slice(&(strsize as u32).to_le_bytes());
+    rec[16] = 2; // IMAGE_SYM_CLASS_EXTERNAL
+    new_records.extend_from_slice(&rec);
+    for &o in offsets {
+        let old = ((o - symoff) / 18) as u32;
+        let new = (nsym + new_records.len() / 18) as u32;
+        let mut rec: [u8; 18] = data[o..o + 18].try_into().unwrap();
+        rec[8..12].copy_from_slice(&0u32.to_le_bytes());
+        rec[12..14].copy_from_slice(&0i16.to_le_bytes());
+        rec[16] = IMAGE_SYM_CLASS_WEAK_EXTERNAL;
+        rec[17] = 1;
+        let mut aux = [0u8; 18];
+        aux[0..4].copy_from_slice(&default.to_le_bytes());
+        aux[4..8].copy_from_slice(&IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY.to_le_bytes());
+        new_records.extend_from_slice(&rec);
+        new_records.extend_from_slice(&aux);
+        data[o + 12..o + 14].copy_from_slice(&IMAGE_SYM_ABSOLUTE.to_le_bytes());
+        data[o + 16] = IMAGE_SYM_CLASS_STATIC;
+        moved.insert(old, new);
+    }
+    let nsec = u16::from_le_bytes([data[2], data[3]]) as usize;
+    for sec in 0..nsec {
+        let h = 20 + sec * 40;
+        let relocs = u32::from_le_bytes(data[h + 24..h + 28].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes([data[h + 32], data[h + 33]]) as usize;
+        for r in 0..count {
+            let p = relocs + r * 10 + 4;
+            let index = u32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+            if let Some(&to) = moved.get(&index) {
+                data[p..p + 4].copy_from_slice(&to.to_le_bytes());
+            }
+        }
+    }
+    let mut strtab = data[stroff..stroff + strsize].to_vec();
+    strtab.extend_from_slice(DEFAULT);
+    let new_strsize = strtab.len() as u32;
+    strtab[0..4].copy_from_slice(&new_strsize.to_le_bytes());
+    let tail = data[stroff + strsize..].to_vec();
+    data.truncate(stroff);
+    data.extend_from_slice(&new_records);
+    data.extend_from_slice(&strtab);
+    data.extend_from_slice(&tail);
+    let new_nsym = (nsym + new_records.len() / 18) as u32;
+    data[12..16].copy_from_slice(&new_nsym.to_le_bytes());
+    data
+}
+
+/// Give a compiled object the `pad_` names of its unit.
+///
+/// The split names the start of a section's bytes `pad_<section>_<address>_<kind>` where
+/// nothing else is sure to name them, and the configuration's `add_references` use those
+/// names to have a unit loaded. The compiled object gets the ones the split object
+/// defines and one for the start of each of the unit's ranges, each where it defines the
+/// symbol the image has at that address.
+fn define_placeholders(
+    mut data: Vec<u8>,
+    split: &[u8],
+    ranges: &[(String, u32)],
+    primary_at: &HashMap<u32, String>,
+) -> Vec<u8> {
+    const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
+    let records = coff_symbol_records(&data);
+    let present: HashSet<&str> = records.iter().map(|r| r.1.as_str()).collect();
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let stroff = symoff + nsym * 18;
+    let strsize = u32::from_le_bytes(data[stroff..stroff + 4].try_into().unwrap()) as usize;
+    let mut new_records: Vec<u8> = Vec::new();
+    let mut new_strings: Vec<u8> = Vec::new();
+    // The names the split object has, and the name of each of the unit's ranges.
+    let mut pads: Vec<String> = coff_symbol_records(split)
+        .into_iter()
+        .filter(|pad| pad.1.starts_with("pad_") && pad.3 > 0 && pad.4 == IMAGE_SYM_CLASS_EXTERNAL)
+        .map(|pad| pad.1)
+        .collect();
+    for (section, start) in ranges {
+        let (index, kind) = if section.starts_with(".text") {
+            (0, "text")
+        } else if section.starts_with(".rdata")
+            || section.starts_with(".xdata")
+            || section.starts_with(".idata")
+            || section.starts_with(".edata")
+        {
+            (1, "rdata")
+        } else {
+            (2, "data")
+        };
+        let name = format!("pad_{index:02}_{start:08X}_{kind}");
+        if !pads.contains(&name) {
+            pads.push(name);
+        }
+    }
+    for pad in pads.iter().map(|name| (0usize, name.clone())) {
+        if present.contains(pad.1.as_str()) {
+            continue;
+        }
+        let Some(address) =
+            pad.1.split('_').nth(2).and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        else {
+            continue;
+        };
+        let Some(primary) = primary_at.get(&address) else { continue };
+        let Some(at) = records.iter().find(|r| &r.1 == primary && r.3 > 0) else { continue };
+        let mut rec = [0u8; 18];
+        let so = (strsize + new_strings.len()) as u32;
+        rec[4..8].copy_from_slice(&so.to_le_bytes());
+        new_strings.extend_from_slice(pad.1.as_bytes());
+        new_strings.push(0);
+        rec[8..12].copy_from_slice(&at.2.to_le_bytes());
+        rec[12..14].copy_from_slice(&at.3.to_le_bytes());
+        rec[16] = IMAGE_SYM_CLASS_EXTERNAL;
+        new_records.extend_from_slice(&rec);
+    }
+    if new_records.is_empty() {
+        return data;
+    }
+    let mut strtab = data[stroff..stroff + strsize].to_vec();
+    strtab.extend_from_slice(&new_strings);
+    let new_strsize = strtab.len() as u32;
+    strtab[0..4].copy_from_slice(&new_strsize.to_le_bytes());
+    let tail = data[stroff + strsize..].to_vec();
+    data.truncate(stroff);
+    data.extend_from_slice(&new_records);
+    data.extend_from_slice(&strtab);
+    data.extend_from_slice(&tail);
+    let new_nsym = (nsym + new_records.len() / 18) as u32;
+    data[12..16].copy_from_slice(&new_nsym.to_le_bytes());
+    data
+}
+
+/// Make a compiled object ask for what its unit's split object asks for, in that order.
+///
+/// A library search loads members in the order objects list the symbols they leave
+/// undefined. The split object lists them in the order the image shows their definers were
+/// loaded, with the references the configuration adds; a recompiled unit lists what its
+/// source refers to, which lacks whatever the original object referred to from code the
+/// link later dropped. The undefined records of `data` are rearranged among their own slots
+/// to follow `split`. One the split does not list goes behind the listed symbol the image
+/// places nearest below it, or else stays behind the records ahead of it. Of the ones only
+/// the split lists, those in `added` are added.
+fn order_needs(
+    mut data: Vec<u8>,
+    split: &[u8],
+    added: &HashSet<&str>,
+    address_of: &dyn Fn(&str) -> Option<u32>,
+) -> Vec<u8> {
+    const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
+    let undefined =
+        |r: &(usize, String, u32, i16, u8, u8)| r.4 == IMAGE_SYM_CLASS_EXTERNAL && r.3 == 0 && r.2 == 0 && r.5 == 0;
+    let wanted: Vec<String> =
+        coff_symbol_records(split).iter().filter(|r| undefined(r)).map(|r| r.1.clone()).collect();
+    let rank: HashMap<&str, usize> =
+        wanted.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    // A symbol the split does not list goes behind the listed one that the image places
+    // nearest below it: the image lays members out in the order they were loaded.
+    let mut by_address: BTreeMap<u32, usize> = BTreeMap::new();
+    for (i, name) in wanted.iter().enumerate() {
+        if let Some(address) = address_of(name) {
+            by_address.insert(address, i);
+        }
+    }
+
+    // Add the records only the split object has.
+    let present: HashSet<String> = coff_symbol_records(&data).into_iter().map(|r| r.1).collect();
+    let symoff = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let nsym = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let stroff = symoff + nsym * 18;
+    let strsize = u32::from_le_bytes(data[stroff..stroff + 4].try_into().unwrap()) as usize;
+    let mut new_records: Vec<u8> = Vec::new();
+    let mut new_strings: Vec<u8> = Vec::new();
+    for name in wanted.iter().filter(|n| !present.contains(*n) && added.contains(n.as_str())) {
+        let mut rec = [0u8; 18];
+        if name.len() <= 8 {
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            let so = (strsize + new_strings.len()) as u32;
+            rec[4..8].copy_from_slice(&so.to_le_bytes());
+            new_strings.extend_from_slice(name.as_bytes());
+            new_strings.push(0);
+        }
+        rec[16] = IMAGE_SYM_CLASS_EXTERNAL;
+        new_records.extend_from_slice(&rec);
+    }
+    if !new_records.is_empty() {
+        let strtab_end = stroff + strsize;
+        let mut strtab = data[stroff..strtab_end].to_vec();
+        strtab.extend_from_slice(&new_strings);
+        let new_strsize = strtab.len() as u32;
+        strtab[0..4].copy_from_slice(&new_strsize.to_le_bytes());
+        let tail = data[strtab_end..].to_vec();
+        data.truncate(stroff);
+        data.extend_from_slice(&new_records);
+        data.extend_from_slice(&strtab);
+        data.extend_from_slice(&tail);
+        let new_nsym = (nsym + new_records.len() / 18) as u32;
+        data[12..16].copy_from_slice(&new_nsym.to_le_bytes());
+    }
+
+    // Rearrange the undefined records among their slots.
+    let slots: Vec<(usize, String)> = coff_symbol_records(&data)
+        .into_iter()
+        .filter(|r| undefined(r))
+        .map(|r| (r.0, r.1))
+        .collect();
+    let mut keyed: Vec<((usize, usize), usize)> = Vec::with_capacity(slots.len());
+    // One with no place in the image either (what it names was dropped) stays behind
+    // everything the object listed ahead of it.
+    let mut furthest = 0usize;
+    for (i, (_, name)) in slots.iter().enumerate() {
+        let key = match rank.get(name.as_str()) {
+            Some(&r) => (r + 1, 0),
+            None => match address_of(name)
+                .and_then(|address| by_address.range(..=address).next_back().map(|(_, &r)| r))
+            {
+                Some(r) => (r + 1, 1 + i),
+                None => (furthest, 1 + i),
+            },
+        };
+        furthest = furthest.max(key.0);
+        keyed.push((key, i));
+    }
+    keyed.sort();
+    let index_of = |offset: usize| ((offset - symoff) / 18) as u32;
+    let mut moved: HashMap<u32, u32> = HashMap::new();
+    let contents: Vec<[u8; 18]> =
+        slots.iter().map(|(o, _)| data[*o..*o + 18].try_into().unwrap()).collect();
+    for (to, &(_, from)) in keyed.iter().enumerate() {
+        let o = slots[to].0;
+        data[o..o + 18].copy_from_slice(&contents[from]);
+        moved.insert(index_of(slots[from].0), index_of(o));
+    }
+    // A weak external names its default by index.
+    const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+    for r in coff_symbol_records(&data) {
+        if r.4 == IMAGE_SYM_CLASS_WEAK_EXTERNAL && r.5 >= 1 {
+            let o = r.0 + 18;
+            let index = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+            if let Some(&to) = moved.get(&index) {
+                data[o..o + 4].copy_from_slice(&to.to_le_bytes());
+            }
+        }
+    }
+    let nsec = u16::from_le_bytes([data[2], data[3]]) as usize;
+    for sec in 0..nsec {
+        let h = 20 + sec * 40;
+        let relocs = u32::from_le_bytes(data[h + 24..h + 28].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes([data[h + 32], data[h + 33]]) as usize;
+        for r in 0..count {
+            let o = relocs + r * 10 + 4;
+            let index = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+            if let Some(&to) = moved.get(&index) {
+                data[o..o + 4].copy_from_slice(&to.to_le_bytes());
+            }
+        }
+    }
+    data
 }
 
 #[cfg(test)]
@@ -679,6 +1023,7 @@ mod fold_tests {
                 unit: "unit.cpp".into(),
                 output: Some(self.dir.join("output.obj")),
                 module: None,
+                needs: None,
                 fold_static: fold_static.iter().map(|s| s.to_string()).collect(),
             })
             .unwrap();
@@ -778,6 +1123,7 @@ mod fold_tests {
             output: Some(fixture.dir.join("output.obj")),
             module: module.map(str::to_string),
             fold_static: Vec::new(),
+            needs: None,
         };
         assert!(fold(args(None)).is_err());
         assert!(fold(args(Some("other"))).is_err());
