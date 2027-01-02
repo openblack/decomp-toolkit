@@ -2290,8 +2290,37 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
             }
         }
     }
+    // Leave room between units for the imports below.
+    const IMPORT_RANKS: u32 = 1 << 12;
+    for rank in definer.values_mut() {
+        *rank *= IMPORT_RANKS;
+    }
     for (import, &i) in &thunk_of {
-        definer.insert(import.clone(), i as u32);
+        definer.insert(import.clone(), i as u32 * IMPORT_RANKS);
+    }
+    // An import only reached through its slot (data, a vftable) has no thunk to show where the
+    // linker loaded it. The hint/name area does: link.exe lays it out in load order, so such an
+    // import comes right after the one whose name precedes its own.
+    let mut imports = obj
+        .symbols
+        .iter()
+        .filter(|(_, s)| s.name.starts_with("__imp_"))
+        .filter_map(|(_, s)| {
+            let section = obj.sections.get(s.section?)?;
+            let at = (s.address as u32).checked_sub(section.address as u32)? as usize;
+            let name = u32::from_le_bytes(section.data.get(at..at + 4)?.try_into().ok()?);
+            (name != 0 && name >> 31 == 0).then(|| (name, s.name.clone()))
+        })
+        .collect_vec();
+    imports.sort();
+    let mut rank = 0;
+    for (_, import) in imports {
+        if let Some(&i) = thunk_of.get(&import) {
+            rank = i as u32 * IMPORT_RANKS;
+        } else if rank != 0 {
+            rank += 1;
+            definer.insert(import, rank);
+        }
     }
     for object in objects.iter_mut() {
         let ranks = object
