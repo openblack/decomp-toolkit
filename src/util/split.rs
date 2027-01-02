@@ -1121,6 +1121,21 @@ fn add_padding_symbols(obj: &mut ObjInfo) -> Result<()> {
             {
                 continue;
             }
+            if obj.architecture == ObjArchitecture::X86
+                && iter.peek().is_some_and(|(_, next)| {
+                    next.flags.is_comdat()
+                        && next.align == Some(4)
+                        && next.address == symbol.address + symbol.size + 4
+                        && has_vftable_locator(obj, section, next)
+                        && section
+                            .splits
+                            .for_range(..=symbol.address as u32)
+                            .next_back()
+                            .is_some_and(|(_, split)| next.address < split.end as u64)
+                })
+            {
+                continue;
+            }
             let (next_name, next_address, next_end, next_align) =
                 if let Some(&(_, next_symbol)) = iter.peek() {
                     (
@@ -1893,7 +1908,36 @@ pub fn split_obj(
 
             if !split.common {
                 let start_off = (current_address.address as u64 - section.address) as usize;
-                let end_off = (split_end.address as u64 - section.address) as usize;
+                let mut data_end = split_end.address;
+                if obj.architecture == ObjArchitecture::X86
+                    && matches!(section.kind, ObjSectionKind::Data | ObjSectionKind::ReadOnlyData)
+                    && section.splits.for_range(data_end..).next().is_some_and(|(start, next)| {
+                        start == data_end && !next.skip && next.align == Some(8)
+                    })
+                    && obj
+                        .symbols
+                        .at_section_address(section_index, data_end)
+                        .any(|(_, next)| next.align == Some(8) && next.flags.is_comdat())
+                {
+                    let mut entries = obj
+                        .symbols
+                        .for_section_range(section_index, current_address.address..data_end);
+                    if let Some((_, last)) = entries.next_back() {
+                        let tail = (last.address + last.size) as u32;
+                        if last.flags.is_comdat()
+                            && last.size_known
+                            && last.size > 0
+                            && tail < data_end
+                            && align_up(tail, 8) == data_end
+                            && entries.all(|(_, s)| s.address + s.size <= tail as u64)
+                            && section.relocations.range(tail..data_end).next().is_none()
+                            && section.data_range(tail, data_end)?.iter().all(|&x| x == 0)
+                        {
+                            data_end = tail;
+                        }
+                    }
+                }
+                let end_off = (data_end as u64 - section.address) as usize;
                 let phys_len = section.data.len();
                 // A `type:bss` logical sub-region marks an uninitialized range
                 // inside an initialized PE section. Emit those units as Bss with
@@ -1924,7 +1968,7 @@ pub fn split_obj(
                     name: split.rename.as_ref().unwrap_or(&section.name).clone(),
                     kind: split_kind,
                     address: 0,
-                    size: split_end.address as u64 - current_address.address as u64,
+                    size: data_end as u64 - current_address.address as u64,
                     data,
                     align,
                     elf_index: out_section_idx + 1,
@@ -2792,5 +2836,109 @@ mod tests {
         assert_eq!(splits, vec![(0x1000, 0x1010), (0x1010, 0x1018)]);
         assert_eq!(obj.symbols[0].size, 12, "A ends at B's locator");
         validate_splits(&obj).unwrap();
+    }
+
+    #[test]
+    fn locator_prefix_and_aligned_tail() {
+        let r4 = |target_symbol| ObjReloc {
+            kind: ObjRelocKind::X86Abs32,
+            target_symbol,
+            addend: 0,
+            module: None,
+        };
+        let section = |name: &str, address, data: Vec<u8>, relocations| ObjSection {
+            name: name.to_string(),
+            kind: ObjSectionKind::ReadOnlyData,
+            address,
+            size: data.len() as u64,
+            data,
+            align: 4,
+            elf_index: 0,
+            relocations: ObjRelocations::new(relocations).unwrap(),
+            virtual_address: None,
+            file_offset: 0,
+            section_known: true,
+            splits: ObjSplits::default(),
+            sub_regions: vec![],
+        };
+        let symbol = |name: &str, address, section, size, flags| ObjSymbol {
+            name: name.to_string(),
+            address,
+            section: Some(section),
+            size,
+            size_known: true,
+            flags,
+            kind: ObjSymbolKind::Object,
+            ..Default::default()
+        };
+        let comdat = ObjSymbolFlagSet(ObjSymbolFlags::Global | ObjSymbolFlags::Comdat);
+        let global = ObjSymbolFlagSet(ObjSymbolFlags::Global.into());
+
+        for (locator, explicit, nonzero, alignment, tail_ref) in [
+            (true, false, false, 8, false),
+            (false, false, false, 8, false),
+            (true, true, false, 8, false),
+            (true, false, true, 8, false),
+            (true, false, false, 4, false),
+            (true, false, false, 8, true),
+        ] {
+            let mut items = vec![
+                symbol("constant", 0x1000, 0, 8, global),
+                symbol("??_7A@@6B@", 0x100c, 0, 4, comdat),
+                symbol("??_R4A@@6B@", 0x1010, 0, 20, comdat),
+                symbol("??_R1B@@8", 0x1028, 0, 8, comdat),
+            ];
+            items[1].align = Some(4);
+            items[3].align = Some(8);
+            if explicit {
+                items.push(symbol("slot", 0x1008, 0, 4, global));
+            }
+            let mut data = vec![0; 48];
+            data[8] = 16;
+            if nonzero {
+                data[36] = 1;
+            }
+            let mut refs = vec![];
+            if locator {
+                refs.push((0x1008, r4(2)));
+            }
+            if tail_ref {
+                refs.push((0x1024, r4(2)));
+            }
+            let mut sec = section(".rdata", 0x1000, data, refs);
+            for (unit, start, end, align) in
+                [("A", 0x1000, 0x1028, 8), ("B", 0x1028, 0x1030, alignment)]
+            {
+                sec.splits.push(
+                    start,
+                    ObjSplit {
+                        unit: unit.into(),
+                        end,
+                        align: Some(align),
+                        common: false,
+                        autogenerated: false,
+                        skip: false,
+                        rename: None,
+                    },
+                );
+            }
+            let mut obj = ObjInfo::new(
+                ObjKind::Executable,
+                ObjArchitecture::X86,
+                "test".into(),
+                items,
+                vec![sec],
+            );
+            add_padding_symbols(&mut obj).unwrap();
+            assert_eq!(
+                obj.symbols.at_section_address(0, 0x1008).count(),
+                usize::from(!locator || explicit)
+            );
+            obj.link_order = resolve_link_order(&obj).unwrap();
+            let parts = split_obj(&obj, None, false).unwrap();
+            let first = &parts[0].sections[0];
+            assert_eq!(first.size, if !nonzero && alignment == 8 && !tail_ref { 36 } else { 40 });
+            assert_eq!(first.relocations.at(8).is_some(), locator);
+        }
     }
 }
