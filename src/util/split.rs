@@ -2016,6 +2016,14 @@ pub fn split_obj(
                             name: target_sym.name.clone(),
                             demangled_name: target_sym.demangled_name.clone(),
                             kind: target_sym.kind,
+                            // An aliased `??_E` is written as the weak external cl.exe makes it.
+                            flags: ObjSymbolFlagSet(
+                                if target_sym.flags.is_alias() && target_sym.name.starts_with("??_E") {
+                                    ObjSymbolFlags::Alias.into()
+                                } else {
+                                    Default::default()
+                                },
+                            ),
                             ..Default::default()
                         })?;
                         reloc.target_symbol = out_sym_idx;

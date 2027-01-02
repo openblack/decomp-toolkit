@@ -1223,6 +1223,29 @@ pub fn write_coff(
     for (index, symbol) in commons {
         symbol_ids[index as usize] = Some(out.add_symbol(symbol));
     }
+    // cl.exe refers to another object's `??_E` the same way: a weak external that defaults to the
+    // `??_G`. link.exe does not resolve a plain undefined `??_E`, which nothing defines.
+    for (index, symbol) in &undefined {
+        let sym = &obj.symbols[*index];
+        let Some(rest) = sym.name.strip_prefix("??_E") else { continue };
+        if !sym.flags.is_alias() {
+            continue;
+        }
+        let target = format!("??_G{rest}");
+        if obj.symbols.for_name(&target).next().is_none() {
+            out.add_symbol(Symbol {
+                name: target.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Linkage,
+                weak: false,
+                section: WriteSymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            });
+        }
+        weak_aliases.push((symbol.name.clone(), target.into_bytes()));
+    }
     let indices: Vec<u32> = undefined.iter().map(|(i, _)| *i).collect();
     let mut pending: std::collections::HashMap<u32, Symbol> = undefined.into_iter().collect();
     // Where the split knows the place of a symbol's definer in the image, that order wins
@@ -1375,6 +1398,8 @@ pub fn weak_external_aliases(mut data: Vec<u8>, aliases: &[(Vec<u8>, Vec<u8>)]) 
         let naux = data[o + 17] as usize;
         let name = name_of(&data, o);
         if class == EXTERNAL && section > 0 {
+            defined.insert(name, i);
+        } else if class == EXTERNAL && name.starts_with(b"??_G") {
             defined.entry(name).or_insert(i);
         } else if (class == WEAK_EXTERNAL || class == EXTERNAL) && naux == 0 && section == 0 {
             if let Some(target) = default_of.get(name.as_slice()) {
