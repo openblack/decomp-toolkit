@@ -332,6 +332,11 @@ pub struct ModuleConfig {
     pub links: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extract: Vec<ExtractConfig>,
+    /// (PE) Leave the export directory to the linker: the split objects name what they export in
+    /// `-export:` directives, as cl.exe's do, and the split's copy of the directory is marked as
+    /// made by the linker.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub generate_exports: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_relocations: Vec<BlockRelocationConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

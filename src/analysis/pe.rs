@@ -311,6 +311,7 @@ fn detect_exports(obj: &mut ObjInfo, pe: &PeFile32) -> Result<()> {
             ExportTarget::Address(rva) => image_base + rva as u64,
             _ => continue, // skip forwarders
         };
+        obj.pe_exports.push((name.to_string(), abs_va));
 
         let Some((sec_idx, _)) =
             obj.sections.iter().find(|(_, s)| abs_va >= s.address && abs_va < s.address + s.size)

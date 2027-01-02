@@ -150,6 +150,10 @@ pub struct ObjInfo {
     /// produces by itself: padding the next object's alignment makes, and the COMMON symbols
     /// it lays out after `.bss`. Such a link leaves the object out.
     pub pe_linker_made: bool,
+    /// The image's named exports, with their addresses.
+    pub pe_exports: Vec<(String, u64)>,
+    /// In a split object: linker directives of its own, such as `-export:`.
+    pub pe_directives: Vec<String>,
 
     /// `type:comment` split declarations `(name, start_va, end_va, owning unit)`,
     /// retained so `dtk coff split` round-trips them into the regenerated splits
@@ -202,6 +206,8 @@ impl ObjInfo {
             pe_import_thunk: None,
             pe_import_library: None,
             pe_linker_made: false,
+            pe_exports: Vec::new(),
+            pe_directives: Vec::new(),
             pe_comment_sections: Vec::new(),
             pe_metadata: None,
         }

@@ -1344,8 +1344,12 @@ pub fn write_coff(
     // Emit this unit's exestr comments as a `.drectve` section
     // (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE), which a comment-aware linker
     // re-embeds and others ignore.
-    if !obj.pe_comment_directives.is_empty() {
-        let data = encode_drectve(obj.pe_comment_directives.iter().map(|(_, p)| p.as_slice()));
+    if !obj.pe_comment_directives.is_empty() || !obj.pe_directives.is_empty() {
+        let mut data = encode_drectve(obj.pe_comment_directives.iter().map(|(_, p)| p.as_slice()));
+        for directive in &obj.pe_directives {
+            data.push(b' ');
+            data.extend_from_slice(directive.as_bytes());
+        }
         let sid = out.add_section(vec![], b".drectve".to_vec(), SectionKind::Linker);
         out.set_section_data(sid, data, 1);
     }

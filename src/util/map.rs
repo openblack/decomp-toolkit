@@ -1196,6 +1196,8 @@ pub fn create_obj(result: &MapInfo) -> Result<ObjInfo> {
         pe_import_thunk: None,
         pe_import_library: None,
         pe_linker_made: false,
+        pe_exports: Vec::new(),
+        pe_directives: Vec::new(),
         pe_comment_sections: Vec::new(),
         pe_metadata: None,
     };
