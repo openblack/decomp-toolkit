@@ -1252,7 +1252,7 @@ pub fn write_coff(
     // over the compiler's: it is what makes a library search pull the members as it did.
     let mut order = cl_undefined_order(obj, &indices);
     order.sort_by_key(|&i| {
-        obj.pe_undefined_rank.get(&obj.symbols[i].name).copied().unwrap_or(u32::MAX)
+        obj.pe_undefined_rank.get(&obj.symbols[i].name).copied().unwrap_or(u64::MAX)
     });
     for index in order {
         if let Some(symbol) = pending.remove(&index) {

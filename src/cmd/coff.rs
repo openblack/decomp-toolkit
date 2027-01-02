@@ -598,7 +598,13 @@ fn fold(args: FoldArgs) -> Result<()> {
             .collect();
         let address_of = |name: &str| -> Option<u32> { Some(by_name.get(name)?.first()?.address) };
         data = define_placeholders(data, &split, &range_sections, &primary_at);
-        data = order_needs(data, &split, &added, &address_of);
+        let object_base = find_object_base(&config)?;
+        // Without following links: `object` may lead out of a linked `object_base` with `..`.
+        let image_path = object_base.join(&module_config.object).normalize();
+        let mut image = open_file(&image_path, true)?;
+        let image = object::File::parse(image.map()?)?;
+        let import_name_of = |name: &str| import_name_address(&image, address_of(name)?);
+        data = order_needs(data, &split, &added, &address_of, &import_name_of);
     }
 
     data = crate::util::coff::comdat_section_symbols_first(data);
@@ -799,6 +805,16 @@ fn define_placeholders(
     data
 }
 
+/// Where the hint and name are that the import address table's slot at `slot` points to. None
+/// for an import by ordinal.
+fn import_name_address(image: &object::File, slot: u32) -> Option<u32> {
+    use object::{Object, ObjectSection};
+    let slot = slot as u64;
+    let entry = image.sections().find_map(|s| s.data_range(slot, 4).ok().flatten())?;
+    let entry = u32::from_le_bytes(entry.try_into().ok()?);
+    (entry != 0 && entry >> 31 == 0).then_some(entry)
+}
+
 /// Make a compiled object ask for what its unit's split object asks for, in that order.
 ///
 /// A library search loads members in the order objects list the symbols they leave
@@ -806,14 +822,19 @@ fn define_placeholders(
 /// loaded, with the references the configuration adds; a recompiled unit lists what its
 /// source refers to, which lacks whatever the original object referred to from code the
 /// link later dropped. The undefined records of `data` are rearranged among their own slots
-/// to follow `split`. One the split does not list goes behind the listed symbol the image
-/// places nearest below it, or else stays behind the records ahead of it. Of the ones only
+/// to follow `split`. One the split does not list goes behind the listed symbol that was
+/// loaded last before it, or else stays behind the records ahead of it. Of the ones only
 /// the split lists, those in `added` are added.
+///
+/// The image lays members out in the order they were loaded, so `address_of` a symbol tells
+/// when that was. An import's is the slot in the import address table, which the linker
+/// sorts: `import_name_of` gives the place of its name instead, which does follow that order.
 fn order_needs(
     mut data: Vec<u8>,
     split: &[u8],
     added: &HashSet<&str>,
     address_of: &dyn Fn(&str) -> Option<u32>,
+    import_name_of: &dyn Fn(&str) -> Option<u32>,
 ) -> Vec<u8> {
     const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
     let undefined =
@@ -822,12 +843,16 @@ fn order_needs(
         coff_symbol_records(split).iter().filter(|r| undefined(r)).map(|r| r.1.clone()).collect();
     let rank: HashMap<&str, usize> =
         wanted.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    // A symbol the split does not list goes behind the listed one that the image places
-    // nearest below it: the image lays members out in the order they were loaded.
-    let mut by_address: BTreeMap<u32, usize> = BTreeMap::new();
+    // Imports only compare with imports.
+    let loaded = |name: &str| -> Option<(bool, u32)> {
+        let is_import = name.starts_with("__imp_");
+        let place = if is_import { import_name_of(name) } else { address_of(name) };
+        place.map(|place| (is_import, place))
+    };
+    let mut by_load: BTreeMap<(bool, u32), usize> = BTreeMap::new();
     for (i, name) in wanted.iter().enumerate() {
-        if let Some(address) = address_of(name) {
-            by_address.insert(address, i);
+        if let Some(place) = loaded(name) {
+            by_load.insert(place, i);
         }
     }
 
@@ -880,9 +905,9 @@ fn order_needs(
     for (i, (_, name)) in slots.iter().enumerate() {
         let key = match rank.get(name.as_str()) {
             Some(&r) => (r + 1, 0),
-            None => match address_of(name)
-                .and_then(|address| by_address.range(..=address).next_back().map(|(_, &r)| r))
-            {
+            None => match loaded(name).and_then(|place| {
+                by_load.range((place.0, 0)..=place).next_back().map(|(_, &r)| r)
+            }) {
                 Some(r) => (r + 1, 1 + i),
                 None => (furthest, 1 + i),
             },
@@ -925,6 +950,55 @@ fn order_needs(
         }
     }
     data
+}
+
+#[cfg(test)]
+mod order_needs_tests {
+    use super::*;
+
+    /// An i386 object that leaves `names` undefined, in that order.
+    fn object(names: &[&str]) -> Vec<u8> {
+        let mut data = vec![0u8; 20];
+        data[..2].copy_from_slice(&0x14Cu16.to_le_bytes());
+        data[8..12].copy_from_slice(&20u32.to_le_bytes());
+        data[12..16].copy_from_slice(&(names.len() as u32).to_le_bytes());
+        let mut strings = vec![0u8; 4];
+        for name in names {
+            let mut record = [0u8; 18];
+            record[4..8].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            record[16] = 2; // IMAGE_SYM_CLASS_EXTERNAL
+            data.extend_from_slice(&record);
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let size = strings.len() as u32;
+        strings[..4].copy_from_slice(&size.to_le_bytes());
+        data.extend_from_slice(&strings);
+        data
+    }
+
+    #[test]
+    fn a_dropped_import_goes_where_it_was_loaded() {
+        // The slots are sorted. The names follow the load order: First, Dropped, Last.
+        let slot = |name: &str| match name {
+            "__imp__Dropped@4" => Some(0x1000),
+            "__imp__Last@4" => Some(0x1004),
+            "__imp__First@4" => Some(0x1008),
+            "_member" => Some(0x0800),
+            _ => None,
+        };
+        let name_of = |name: &str| match name {
+            "__imp__First@4" => Some(0x2000),
+            "__imp__Dropped@4" => Some(0x2010),
+            "__imp__Last@4" => Some(0x2020),
+            _ => None,
+        };
+        let split = object(&["_member", "__imp__First@4", "__imp__Last@4"]);
+        let compiled = object(&["__imp__Last@4", "__imp__Dropped@4", "__imp__First@4", "_member"]);
+        let ordered = order_needs(compiled, &split, &HashSet::new(), &slot, &name_of);
+        let names: Vec<String> = coff_symbol_records(&ordered).into_iter().map(|r| r.1).collect();
+        assert_eq!(names, ["_member", "__imp__First@4", "__imp__Dropped@4", "__imp__Last@4"]);
+    }
 }
 
 #[cfg(test)]
@@ -2107,8 +2181,11 @@ fn load_analyze_coff(
     }
 
     obj.pe_common_symbols = module_config.common_symbols.iter().cloned().collect();
-    obj.pe_add_references =
-        module_config.add_references.iter().map(|r| (r.unit.clone(), r.symbol.clone())).collect();
+    obj.pe_add_references = module_config
+        .add_references
+        .iter()
+        .map(|r| (r.unit.clone(), r.symbol.clone(), r.after.clone()))
+        .collect();
 
     // Apply add_relocations from config
     for reloc in &module_config.add_relocations {

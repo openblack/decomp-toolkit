@@ -128,12 +128,13 @@ pub struct ObjInfo {
 
     /// `add_references` from the config, `(unit, symbol)`: symbols a unit's object leaves
     /// undefined although no relocation of its shows them (a reference of a COMDAT copy the
-    /// linker discarded, or one the compiler recorded in the symbol table alone).
-    pub pe_add_references: Vec<(String, String)>,
+    /// linker discarded, or one the compiler recorded in the symbol table alone). The third is
+    /// the symbol the object lists right before it, if the config says.
+    pub pe_add_references: Vec<(String, String, Option<String>)>,
     /// In a split object: where the image shows the definer of each undefined symbol was
     /// loaded (its unit's place in the link order), by symbol name. The object lists them in
     /// that order, so a linker searching libraries pulls their members as the original did.
-    pub pe_undefined_rank: std::collections::HashMap<String, u32>,
+    pub pe_undefined_rank: std::collections::HashMap<String, u64>,
     /// `common_symbols` from the config.
     pub pe_common_symbols: std::collections::HashSet<String>,
     /// In a split object: the image address of each COMMON symbol it declares, by name. link.exe

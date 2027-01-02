@@ -422,6 +422,10 @@ pub struct AddReferenceConfig {
     pub unit: String,
     /// The symbol's name.
     pub symbol: String,
+    /// A symbol the unit references too, which the object lists right before this one. Needed
+    /// where the order matters and the image does not tell it, because it lacks the symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

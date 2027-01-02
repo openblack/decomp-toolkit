@@ -2143,7 +2143,7 @@ fn import_thunk(object: &ObjInfo) -> Option<String> {
 fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<()> {
     let unit_index: HashMap<&str, usize> =
         obj.link_order.iter().enumerate().map(|(i, u)| (u.name.as_str(), i)).collect();
-    for (unit, symbol) in &obj.pe_add_references {
+    for (unit, symbol, _) in &obj.pe_add_references {
         let Some(&i) = unit_index.get(unit.as_str()) else {
             bail!("add_references: unit '{unit}' not in link order");
         };
@@ -2313,13 +2313,18 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
         })
         .collect_vec();
     imports.sort();
-    let mut rank = 0;
+    // Those ahead of the first thunk, which an image whose link dropped unreferenced thunks can
+    // have many of, come right before it.
+    let mut rank = imports
+        .iter()
+        .position(|(_, import)| thunk_of.contains_key(import))
+        .map(|first| (thunk_of[&imports[first].1] as u32 * IMPORT_RANKS).saturating_sub(first as u32 + 1));
     for (_, import) in imports {
         if let Some(&i) = thunk_of.get(&import) {
-            rank = i as u32 * IMPORT_RANKS;
-        } else if rank != 0 {
-            rank += 1;
-            definer.insert(import, rank);
+            rank = Some(i as u32 * IMPORT_RANKS);
+        } else if let Some(rank) = &mut rank {
+            *rank += 1;
+            definer.insert(import, *rank);
         }
     }
     for object in objects.iter_mut() {
@@ -2330,10 +2335,19 @@ fn prepare_for_library_search(obj: &ObjInfo, objects: &mut [ObjInfo]) -> Result<
             .filter_map(|(_, s)| {
                 // The CRT's old names (OLDNAMES) are aliases of the underscored ones.
                 let rank = definer.get(&s.name).or_else(|| definer.get(&format!("_{}", s.name)))?;
-                Some((s.name.clone(), *rank))
+                // Leave room between ranks for the `after` references.
+                Some((s.name.clone(), (*rank as u64) << 8))
             })
             .collect_vec();
         object.pe_undefined_rank.extend(ranks);
+    }
+    for (unit, symbol, after) in &obj.pe_add_references {
+        let Some(after) = after else { continue };
+        let ranks = &mut objects[unit_index[unit.as_str()]].pe_undefined_rank;
+        let Some(&rank) = ranks.get(after) else {
+            bail!("add_references: '{symbol}' goes after '{after}', which '{unit}' does not refer to");
+        };
+        ranks.insert(symbol.clone(), rank + 1);
     }
     Ok(())
 }
